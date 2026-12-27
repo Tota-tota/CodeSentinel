@@ -1,6 +1,7 @@
-import { getRefDiff, getStagedDiff, isGitRepository } from './git.js';
+import { getRefDiff, isGitRepository, readStagedRepository } from './git.js';
 import { CodeGraph } from './graph.js';
 import { SASTEngine } from './sast.js';
+import { redactDiff, redactSecrets } from './secrets.js';
 import type {
   BlastRadiusResult,
   CodeReviewSuggestion,
@@ -18,7 +19,7 @@ export interface ReviewOptions {
   mode?: 'full' | 'staged' | 'diff';
   diffRef?: string;
   useLLM?: boolean;
-  /** Optional graph instance to reuse an already indexed CodeGraph. */
+  /** Optional working-tree graph to reuse in full or ref-diff mode. */
   graph?: CodeGraph;
 }
 
@@ -29,21 +30,16 @@ export interface CompactPromptBundle {
 
 type LLMReview = { provider: string; suggestions: CodeReviewSuggestion[] };
 
-function reviewDiff(rootDir: string, mode: ReviewReport['mode'], diffRef?: string): {
-  diffFiles: DiffFile[];
-  onlyLines?: Map<string, Set<number>>;
-} {
-  if (mode !== 'staged' && mode !== 'diff') return { diffFiles: [] };
-  if (!isGitRepository(rootDir)) throw new Error(`Not a git repository: ${rootDir}`);
+function reviewDiff(rootDir: string, diffRef?: string): DiffFile[] {
+  if (!isGitRepository(rootDir)) throw new Error('Not a git repository: ' + rootDir);
+  return getRefDiff(rootDir, diffRef ?? 'HEAD~1...HEAD');
+}
 
-  const diffFiles = mode === 'staged'
-    ? getStagedDiff(rootDir)
-    : getRefDiff(rootDir, diffRef ?? 'HEAD~1...HEAD');
-  const onlyLines = new Map(
+function changedLines(diffFiles: DiffFile[]): Map<string, Set<number>> {
+  return new Map(
     diffFiles.filter((file) => file.status !== 'deleted')
       .map((file) => [file.filePath, new Set(file.addedLines)] as const),
   );
-  return { diffFiles, onlyLines };
 }
 
 export class HybridReviewer {
@@ -51,17 +47,20 @@ export class HybridReviewer {
 
   public async review(rootDir: string, options: ReviewOptions = {}): Promise<ReviewReport> {
     const mode = options.mode ?? 'full';
-    const ownsGraph = !options.graph;
-    const graph = options.graph ?? new CodeGraph(rootDir);
+    const staged = mode === 'staged' ? readStagedRepository(rootDir) : undefined;
+    const diffFiles = staged?.diffFiles ?? (mode === 'diff' ? reviewDiff(rootDir, options.diffRef) : []);
+    const graph = staged ? new CodeGraph(rootDir, ':memory:', staged.config) : options.graph ?? new CodeGraph(rootDir);
+    const ownsGraph = graph !== options.graph;
 
     try {
-      graph.indexRepository();
+      if (staged) graph.indexSnapshot(staged.sources);
+      else graph.indexRepository();
       const health = graph.getArchitectureHealth();
 
-      const { diffFiles, onlyLines } = reviewDiff(rootDir, mode, options.diffRef);
       const findings = this.sast.scanRepository(rootDir, {
         config: graph.getConfig(),
-        onlyLines,
+        onlyLines: mode === 'full' ? undefined : changedLines(diffFiles),
+        sources: staged?.sources,
         nodes: graph.getAllNodes(),
       });
 
@@ -180,6 +179,8 @@ export class HybridReviewer {
       'Return JSON array of suggestions: [{"filePath","lineRange":[start,end],"title","problem","suggestedPatch","severity":"INFO|WARNING|ERROR|CRITICAL"}].',
     ];
 
+    const credentials = [process.env.OPENAI_API_KEY, process.env.GEMINI_API_KEY, process.env.ANTHROPIC_API_KEY]
+      .filter((key): key is string => Boolean(key));
     const files = new Set<string>();
     const symbols = new Set<string>();
 
@@ -207,11 +208,12 @@ export class HybridReviewer {
       sections.push('## Diff Hunks');
       for (const df of diffFiles.slice(0, 10)) {
         files.add(df.filePath);
-        sections.push(`### ${df.filePath} (${df.status})\n${truncate(df.patch, 1500)}`);
+        const paths = df.previousPath ? [df.previousPath, df.filePath] : [df.filePath];
+        sections.push(`### ${df.filePath} (${df.status})\n${truncate(redactDiff(paths, df.patch, credentials), 1500)}`);
       }
     }
 
-    const prompt = sections.join('\n\n');
+    const prompt = redactSecrets(sections.join('\n\n'), credentials);
     return {
       prompt,
       stats: {

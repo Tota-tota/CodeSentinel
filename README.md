@@ -196,7 +196,9 @@ jobs:
 
 The workflow blocks security findings at `ERROR` or `CRITICAL`; code-quality findings appear in the artifact. Add `fail-on-quality: warning` to also block quality findings at `WARNING` or higher. Set `fail-on` to apply a shared threshold across both categories. When multiple thresholds are set, findings that meet any threshold fail the step.
 
-Repository analysis runs locally by default. When you opt in to LLM review, CodeSentinel sends a compact prompt containing findings, relevant code snippets, and diff context to the configured provider. Enable it only for repositories you can share with that provider.
+Staged review reads source files and configuration from the Git index. The staged dependency graph is built in memory, so it leaves the working-tree graph available for regular scans.
+
+Repository analysis runs locally by default. When you opt in to LLM review, CodeSentinel sends a compact prompt containing findings, relevant code snippets, and diff context to the configured provider. CodeSentinel redacts recognized credentials before sending the prompt and omits diffs for credential files such as .env and private-key files. Enable LLM review only for repositories you can share with that provider.
 
 ## Docker
 

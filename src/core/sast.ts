@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CodeNode, CustomRuleConfig, FindingCategory, SASTFinding, SentinelConfig, Severity } from './types.js';
+import { REDACTED_CREDENTIAL, SECRET_PATTERNS } from './secrets.js';
 import {
   DEFAULT_CONFIG,
   findingCategory,
@@ -32,19 +33,6 @@ interface FileScanContext {
   isTest: boolean;
   isCli: boolean;
 }
-
-const SECRET_PATTERNS: { label: string; regex: RegExp; sev: Severity }[] = [
-  { label: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/, sev: 'CRITICAL' },
-  { label: 'GitHub Token', regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}\b/, sev: 'CRITICAL' },
-  { label: 'OpenAI/Anthropic API Key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,}\b/, sev: 'CRITICAL' },
-  { label: 'Google API Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/, sev: 'CRITICAL' },
-  { label: 'Private Key Header', regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/, sev: 'CRITICAL' },
-  {
-    label: 'Hardcoded Secret Assignment',
-    regex: /\b(?:api_?key|secret|password|passwd|auth_?token|access_?token)\s*[:=]\s*['"`][A-Za-z0-9_\-+/=]{12,}['"`]/i,
-    sev: 'ERROR',
-  },
-];
 
 function regexLineFindings(
   lines: string[],
@@ -94,7 +82,7 @@ const BUILT_IN_RULES: BuiltInRule[] = [
               line: i + 1,
               column: (m.index ?? 0) + 1,
               message: `Possible ${p.label} committed in source code.`,
-              snippet: '[Credential redacted]',
+              snippet: REDACTED_CREDENTIAL,
             });
             break;
           }
@@ -293,6 +281,8 @@ export interface ScanOptions {
   config?: SentinelConfig;
   /** Optional map of posix rel path -> set of changed line numbers for diff-only reviews. */
   onlyLines?: Map<string, Set<number>>;
+  /** Optional repository snapshot supplying file contents instead of the working tree. */
+  sources?: ReadonlyMap<string, string>;
   /** Optional AST nodes to emit QUAL-002 complexity findings. */
   nodes?: CodeNode[];
 }
@@ -301,8 +291,14 @@ export class SASTEngine {
   public scanRepository(rootDir: string, options: ScanOptions = {}): SASTFinding[] {
     const config = options.config ?? loadConfig(rootDir);
     const disabled = new Set(config.disabledRules);
-    const findings = walkSourceFiles(rootDir, config).flatMap((absPath) =>
-      this.scanFile(rootDir, absPath, config, disabled, options.onlyLines),
+    const files = options.sources
+      ? Array.from(options.sources, ([relPath, content]) => ({ relPath, read: () => content }))
+      : walkSourceFiles(rootDir, config).map((absPath) => ({
+          relPath: toPosix(path.relative(rootDir, absPath)),
+          read: () => fs.readFileSync(absPath, 'utf-8'),
+        }));
+    const findings = files.flatMap(({ relPath, read }) =>
+      this.scanFile(relPath, read, config, disabled, options.onlyLines),
     );
 
     if (options.nodes && !disabled.has('QUAL-002')) {
@@ -318,18 +314,17 @@ export class SASTEngine {
   }
 
   private scanFile(
-    rootDir: string,
-    absPath: string,
+    relPath: string,
+    read: () => string,
     config: SentinelConfig,
     disabled: Set<string>,
     onlyLines?: Map<string, Set<number>>,
   ): SASTFinding[] {
-    const relPath = toPosix(path.relative(rootDir, absPath));
     const allowedLines = onlyLines?.get(relPath);
     if ((onlyLines && !allowedLines) || isTestFile(relPath)) return [];
     let content: string;
     try {
-      content = fs.readFileSync(absPath, 'utf-8');
+      content = read();
     } catch {
       return [];
     }

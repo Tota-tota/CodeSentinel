@@ -72,9 +72,16 @@ export function isTestFile(filePath: string): boolean {
 
 export function loadConfig(rootDir: string): SentinelConfig {
   const configPath = path.join(rootDir, '.codesentinel.json');
-  if (!fs.existsSync(configPath)) return { ...DEFAULT_CONFIG, ignore: [...DEFAULT_CONFIG.ignore] };
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Partial<SentinelConfig>;
+    return parseConfig(fs.readFileSync(configPath, 'utf-8'));
+  } catch {
+    return parseConfig();
+  }
+}
+
+export function parseConfig(contents?: string): SentinelConfig {
+  try {
+    const raw = JSON.parse(contents ?? '{}') as Partial<SentinelConfig>;
     const validSeverities = new Set<Severity>(['INFO', 'WARNING', 'ERROR', 'CRITICAL']);
     const customRules = Array.isArray(raw.customRules)
       ? raw.customRules.filter(

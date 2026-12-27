@@ -55,6 +55,19 @@ interface IndexedFile extends Record<string, string | number> {
   mtime_ms: number;
 }
 
+interface IndexSource {
+  relPath: string;
+  read: () => { content: string; mtime: number } | undefined;
+}
+
+function readDiskSource(absPath: string): ReturnType<IndexSource['read']> {
+  try {
+    return { mtime: fs.statSync(absPath).mtimeMs, content: fs.readFileSync(absPath, 'utf-8') };
+  } catch {
+    return undefined;
+  }
+}
+
 export class CodeGraph {
   private readonly db: DatabaseSync;
   private readonly rootDir: string;
@@ -141,8 +154,23 @@ export class CodeGraph {
    */
   public indexRepository(force = false): IndexSummary {
     const start = Date.now();
-    const diskFiles = walkSourceFiles(this.rootDir, this.config);
-    const files = diskFiles.map((absPath) => ({ absPath, relPath: toPosix(path.relative(this.rootDir, absPath)) }));
+    const files = walkSourceFiles(this.rootDir, this.config).map((absPath) => ({
+      relPath: toPosix(path.relative(this.rootDir, absPath)),
+      read: () => readDiskSource(absPath),
+    }));
+    return this.indexSources(files, force, start);
+  }
+
+  public indexSnapshot(sources: ReadonlyMap<string, string>): IndexSummary {
+    const start = Date.now();
+    const files = Array.from(sources, ([relPath, content]) => ({
+      relPath,
+      read: () => ({ content, mtime: 0 }),
+    }));
+    return this.indexSources(files, false, start);
+  }
+
+  private indexSources(files: IndexSource[], force: boolean, start: number): IndexSummary {
     const diskPaths = new Set(files.map(({ relPath }) => relPath));
     const statements = this.prepareIndexStatements();
     let indexedFiles = 0;
@@ -152,8 +180,8 @@ export class CodeGraph {
     try {
       const existingRows = this.db.prepare('SELECT file_path, hash, mtime_ms FROM files').all() as IndexedFile[];
       const existing = new Map(existingRows.map((row) => [row.file_path, row]));
-      for (const { absPath, relPath } of files) {
-        if (this.indexFile(absPath, relPath, force ? undefined : existing.get(relPath), statements)) indexedFiles++;
+      for (const file of files) {
+        if (this.indexFile(file, force ? undefined : existing.get(file.relPath), statements)) indexedFiles++;
       }
 
       for (const oldPath of existing.keys()) {
@@ -205,20 +233,14 @@ export class CodeGraph {
   }
 
   private indexFile(
-    absPath: string,
-    relPath: string,
+    file: IndexSource,
     previous: IndexedFile | undefined,
     statements: IndexStatements,
   ): boolean {
-    let mtime: number;
-    let content: string;
-    try {
-      mtime = fs.statSync(absPath).mtimeMs;
-      content = fs.readFileSync(absPath, 'utf-8');
-    } catch {
-      return false;
-    }
-
+    const input = file.read();
+    if (!input) return false;
+    const { content, mtime } = input;
+    const { relPath } = file;
     const hash = sha256(content);
     const changed = previous?.hash !== hash;
     if (changed) this.replaceFileSymbols(relPath, this.parser.parseContent(relPath, content), statements);

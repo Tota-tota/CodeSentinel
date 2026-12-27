@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import { CodeGraph } from '../core/graph.js';
 import { getStagedDiff, getWorkingTreeDiff, parseUnifiedDiff } from '../core/git.js';
 import {
   HybridReviewer,
@@ -108,7 +109,7 @@ index 1111111..2222222 100644
       execFileSync('git', ['add', '-A'], { cwd: repo });
       const files = getStagedDiff(repo);
       assert.equal(files.length, 3);
-      assert.ok(files.some((file) => file.filePath === moved && file.status === 'renamed'));
+      assert.equal(files.find((file) => file.filePath === moved && file.status === 'renamed')?.previousPath, original);
       assert.ok(files.some((file) => file.filePath === removed && file.status === 'deleted'));
       assert.deepEqual(files.find((file) => file.filePath === changed)?.addedLines, [2]);
 
@@ -174,6 +175,116 @@ index 1111111..2222222 100644
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
+  });
+
+  it('reviews staged source, settings and dependencies when the worktree differs', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'codesentinel-staged-source-'));
+    const source = path.join(repo, 'base.ts');
+    const consumer = path.join(repo, 'consumer.ts');
+    const config = path.join(repo, '.codesentinel.json');
+    const baseline = 'export function shared() { return 1; }\n';
+
+    try {
+      initGit(repo);
+      fs.writeFileSync(source, baseline);
+      fs.writeFileSync(consumer, "import { shared } from './base.js';\nexport const result = shared();\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo });
+
+      fs.writeFileSync(source, baseline + '// TODO explain behavior\n');
+      fs.writeFileSync(config, '{}');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      fs.unlinkSync(source);
+      fs.writeFileSync(consumer, 'export const result = 1;\n');
+      fs.writeFileSync(config, JSON.stringify({ disabledRules: ['QUAL-003'] }));
+
+      const activeGraph = new CodeGraph(repo);
+      try {
+        activeGraph.indexRepository();
+        const report = await new HybridReviewer().review(repo, { mode: 'staged', graph: activeGraph });
+        assert.ok(report.findings.some((f) => f.ruleId === 'QUAL-003' && f.filePath === 'base.ts' && f.line === 2));
+        assert.ok(report.blastRadiusSummary.some((b) => b.filePath === 'base.ts' && b.affectedFiles.includes('consumer.ts')));
+        assert.equal(activeGraph.getNodesInFile('base.ts').length, 0);
+      } finally {
+        activeGraph.close();
+      }
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts credentials from added and removed diff lines before a model request', async (t) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'codesentinel-llm-redaction-'));
+    const oldValue = 'LocalOnlyOldCredential741';
+    const newValue = 'LocalOnlyNewCredential852';
+    const modelKey = 'fixture-local-model-key-001';
+    const priorOpenAiKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = modelKey;
+    const requests: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options?: RequestInit) => {
+      const body = JSON.parse(String(options?.body)) as { messages: { content: string }[] };
+      requests.push(body.messages[0].content);
+      return Response.json({ choices: [{ message: { content: '[]' } }] });
+    });
+    try {
+      initGit(repo);
+      fs.writeFileSync(path.join(repo, 'source.ts'), 'const password = "' + oldValue + '";\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo });
+
+      fs.writeFileSync(path.join(repo, 'source.ts'), [
+        'const password = "' + newValue + '";',
+        'const unrelated = "' + modelKey + '";',
+        'const build_password =',
+        '  "fixture-multiline-value";',
+        'export function keepHelpfulContext() { return 2; }',
+        '',
+      ].join('\n'));
+      fs.writeFileSync(path.join(repo, '.env'), 'DEMO_CONFIG_VALUE=fixture-file-value\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+
+      const report = await new HybridReviewer().review(repo, { mode: 'staged', useLLM: true });
+      assert.equal(report.llmUsed, true);
+      assert.equal(requests.length, 1);
+      assert.ok(requests[0].includes('[Credential redacted]'));
+      assert.ok(requests[0].includes('[Credential file omitted]'));
+      assert.ok(requests[0].includes('keepHelpfulContext'));
+      for (const privateValue of [oldValue, newValue, modelKey, 'fixture-file-value', 'fixture-multiline-value']) {
+        assert.ok(!requests[0].includes(privateValue));
+      }
+    } finally {
+      if (priorOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = priorOpenAiKey;
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('omits the whole body of private-key blocks, including both diff sides', () => {
+    const patch = [
+      'diff --git a/config.txt b/config.txt',
+      '@@ -1,4 +1,4 @@',
+      '-BEGIN_MARKER',
+      '-old-fixture-material',
+      '+BEGIN_MARKER',
+      '+new-fixture-material',
+      '-END_MARKER',
+      '+END_MARKER',
+      '+keep ordinary changes',
+    ].join('\n').replaceAll('BEGIN_MARKER', '-----BEGIN PRIVATE KEY-----')
+      .replaceAll('END_MARKER', '-----END PRIVATE KEY-----');
+    const { prompt } = new HybridReviewer().buildCompactPrompt([], [], [{
+      filePath: 'config.txt', status: 'modified', patch, hunks: [], addedLines: [],
+    }]);
+    assert.ok(!prompt.includes('old-fixture-material'));
+    assert.ok(!prompt.includes('new-fixture-material'));
+    assert.ok(prompt.includes('keep ordinary changes'));
+
+    const renamed = new HybridReviewer().buildCompactPrompt([], [], [{
+      filePath: 'settings.txt', previousPath: '.env', status: 'renamed',
+      patch: '+fixture-credential-from-renamed-file', hunks: [], addedLines: [],
+    }]);
+    assert.ok(renamed.prompt.includes('[Credential file omitted]'));
+    assert.ok(!renamed.prompt.includes('fixture-credential-from-renamed-file'));
   });
 
   it('parses LLM JSON suggestions cleanly and rejects malformed text', () => {

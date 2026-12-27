@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import type { DiffFile } from './types.js';
-import { toPosix } from './utils.js';
+import type { DiffFile, SentinelConfig } from './types.js';
+import { parseConfig, SUPPORTED_EXTENSIONS, toPosix } from './utils.js';
+import * as path from 'node:path';
 
 function runGit(repoDir: string, args: string[]): string {
   return execFileSync('git', args, {
@@ -29,7 +30,106 @@ function readGitDiff(repoDir: string, revision: string[]): DiffFile[] {
 }
 
 export function getStagedDiff(repoDir: string): DiffFile[] {
-  return readGitDiff(repoDir, ['--cached']);
+  return readGitDiff(repoDir, ['--cached', '--relative']);
+}
+
+export interface StagedRepository {
+  diffFiles: DiffFile[];
+  config: SentinelConfig;
+  sources: ReadonlyMap<string, string>;
+}
+
+const BLOB_BATCH_BYTES = 8 * 1024 * 1024;
+const GIT_INDEX_OPTIONS = ['ls-files', '--stage', '-z', '--', '.'];
+
+export function readStagedRepository(repoDir: string): StagedRepository {
+  // Capture object IDs around patch generation so both views refer to the same index.
+  const index = runGit(repoDir, GIT_INDEX_OPTIONS);
+  const diffFiles = getStagedDiff(repoDir);
+  if (index !== runGit(repoDir, GIT_INDEX_OPTIONS)) {
+    throw new Error('The Git index changed during the review. Retry with a stable index.');
+  }
+
+  const entries = readIndexEntries(index);
+  const configEntry = entries.find((entry) => entry.filePath === '.codesentinel.json');
+  const config = parseConfig(configEntry && runGit(repoDir, ['cat-file', 'blob', configEntry.oid]));
+  const ignored = new Set(config.ignore);
+  const candidates = entries.filter((entry) =>
+    SUPPORTED_EXTENSIONS.has(path.posix.extname(entry.filePath).toLowerCase()) &&
+    !entry.filePath.split('/').some((part) => ignored.has(part)),
+  );
+  const blobs = readSourceBlobs(repoDir, candidates.map((entry) => entry.oid), config.maxFileSizeBytes);
+  const sources = new Map<string, string>();
+  for (const { filePath, oid } of candidates) {
+    const content = blobs.get(oid);
+    if (content !== undefined) sources.set(filePath, content);
+  }
+  return { diffFiles, config, sources };
+}
+
+function readIndexEntries(index: string): { filePath: string; oid: string }[] {
+  const entries = [];
+  for (const entry of index.split('\0').filter(Boolean)) {
+    const separator = entry.indexOf('\t');
+    const [mode, oid, stage] = entry.slice(0, separator).split(' ');
+    if (stage !== '0') throw new Error('Resolve unmerged Git index entries before running a staged review.');
+    if (mode !== '100644' && mode !== '100755') continue;
+    entries.push({ filePath: toPosix(entry.slice(separator + 1)), oid });
+  }
+  return entries;
+}
+
+function gitBatch(repoDir: string, args: string[], input: string, maxBuffer = 16 * 1024 * 1024): Buffer {
+  return execFileSync('git', ['cat-file', ...args], {
+    cwd: repoDir,
+    input,
+    maxBuffer,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function readSourceBlobs(repoDir: string, objectIds: string[], maxSize: number): Map<string, string> {
+  const results = new Map<string, string>();
+  if (objectIds.length === 0) return results;
+
+  const requested = [...new Set(objectIds)].join('\n') + '\n';
+  const rows = gitBatch(repoDir, ['--batch-check'], requested).toString('utf8').trimEnd().split('\n');
+  let pending: string[] = [];
+  let pendingBytes = 0;
+  const flush = () => {
+    if (pending.length === 0) return;
+    const data = gitBatch(repoDir, ['--batch'], pending.join('\n') + '\n', pendingBytes);
+    readBlobResponse(data, pending, results);
+    pending = [];
+    pendingBytes = 0;
+  };
+
+  for (const row of rows) {
+    const [oid, type, bytes] = row.split(' ');
+    if (type !== 'blob') throw new Error('Unable to read an indexed Git blob.');
+    const size = Number(bytes);
+    if (size > maxSize) continue;
+    const expectedBytes = size + 100; // Object header and separators.
+    if (pendingBytes + expectedBytes > BLOB_BATCH_BYTES) flush();
+    pending.push(oid);
+    pendingBytes += expectedBytes;
+  }
+  flush();
+  return results;
+}
+
+function readBlobResponse(data: Buffer, objectIds: string[], results: Map<string, string>): void {
+  let offset = 0;
+  for (const expected of objectIds) {
+    const headerEnd = data.indexOf(10, offset);
+    const [oid, type, bytes] = data.toString('ascii', offset, headerEnd).split(' ');
+    const end = headerEnd + 1 + Number(bytes);
+    if (oid !== expected || type !== 'blob' || data[end] !== 10) {
+      throw new Error('Unexpected response while reading an indexed Git blob.');
+    }
+    results.set(oid, data.toString('utf8', headerEnd + 1, end));
+    offset = end + 1;
+  }
 }
 
 export function getRefDiff(repoDir: string, diffRef: string): DiffFile[] {
@@ -73,8 +173,8 @@ function decodeGitPath(field: string): string {
   return Buffer.concat(bytes).toString('utf8');
 }
 
-function stripPatchPrefix(value: string): string | undefined {
-  return value === '/dev/null' ? undefined : value.replace(/^[ab]\//, '');
+function stripPatchPrefix(value: string | undefined): string | undefined {
+  return value === '/dev/null' ? undefined : value?.replace(/^[ab]\//, '');
 }
 
 function headerPath(header: string): string | undefined {
@@ -94,27 +194,25 @@ function headerPath(header: string): string | undefined {
   return match ? stripPatchPrefix(decodeGitPath(match[1])) : undefined;
 }
 
-function parseFileMetadata(lines: string[]): Pick<DiffFile, 'filePath' | 'status'> | undefined {
-  let oldPath: string | undefined;
-  let newPath: string | undefined;
-  let status: DiffFile['status'] = 'modified';
+function readPathHeader(headers: string[], prefix: string): string | undefined {
+  const line = headers.find((header) => header.startsWith(prefix));
+  return line === undefined ? undefined : decodeGitPath(line.slice(prefix.length));
+}
 
-  for (const line of lines.slice(1)) {
-    if (line.startsWith('@@') || line === 'GIT binary patch') break;
-    if (line.startsWith('new file mode ')) status = 'added';
-    else if (line.startsWith('deleted file mode ')) status = 'deleted';
-    else if (line.startsWith('rename to ')) {
-      status = 'renamed';
-      newPath = decodeGitPath(line.slice(10));
-    } else if (line.startsWith('--- ')) {
-      oldPath = stripPatchPrefix(decodeGitPath(line.slice(4)));
-    } else if (line.startsWith('+++ ')) {
-      newPath = stripPatchPrefix(decodeGitPath(line.slice(4)));
-    }
-  }
-
-  const filePath = (status === 'deleted' ? oldPath : newPath) ?? headerPath(lines[0]);
-  if (filePath) return { filePath: toPosix(filePath), status };
+function parseFileMetadata(lines: string[]): Pick<DiffFile, 'filePath' | 'previousPath' | 'status'> | undefined {
+  const end = lines.findIndex((line) => line.startsWith('@@') || line === 'GIT binary patch');
+  const headers = lines.slice(1, end < 0 ? lines.length : end);
+  const renamed = readPathHeader(headers, 'rename to ');
+  const deleted = headers.some((line) => line.startsWith('deleted file mode '));
+  const added = headers.some((line) => line.startsWith('new file mode '));
+  const status = renamed ? 'renamed' : deleted ? 'deleted' : added ? 'added' : 'modified';
+  const oldPath = renamed ? readPathHeader(headers, 'rename from ') : stripPatchPrefix(readPathHeader(headers, '--- '));
+  const newPath = renamed ?? stripPatchPrefix(readPathHeader(headers, '+++ '));
+  const filePath = (deleted ? oldPath : newPath) ?? headerPath(lines[0]);
+  if (!filePath) return;
+  const metadata: Pick<DiffFile, 'filePath' | 'previousPath' | 'status'> = { filePath: toPosix(filePath), status };
+  if (renamed && oldPath) metadata.previousPath = toPosix(oldPath);
+  return metadata;
 }
 
 function parseDiffFile(chunk: string): DiffFile | undefined {

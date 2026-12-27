@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { getRefDiff, getStagedDiff, isGitRepository } from '../core/git.js';
+import { getRefDiff, isGitRepository, readStagedRepository } from '../core/git.js';
 import { CodeGraph } from '../core/graph.js';
 import { HybridReviewer } from '../core/reviewer.js';
 import { resolveSafePath } from '../core/utils.js';
@@ -172,14 +172,12 @@ export function createMcpServer(defaultRootDir: string): McpServer {
         if (!isGitRepository(lockedRoot)) {
           return errorResult(`Not a git repository: ${lockedRoot}`);
         }
-        const diffs =
-          (mode ?? 'staged') === 'staged'
-            ? getStagedDiff(lockedRoot)
-            : getRefDiff(lockedRoot, diffRef ?? 'HEAD~1...HEAD');
-
-        const graph = new CodeGraph(lockedRoot);
+        const staged = (mode ?? 'staged') === 'staged' ? readStagedRepository(lockedRoot) : undefined;
+        const diffs = staged?.diffFiles ?? getRefDiff(lockedRoot, diffRef ?? 'HEAD~1...HEAD');
+        const graph = staged ? new CodeGraph(lockedRoot, ':memory:', staged.config) : new CodeGraph(lockedRoot);
         try {
-          graph.indexRepository();
+          if (staged) graph.indexSnapshot(staged.sources);
+          else graph.indexRepository();
           const changed = diffs.map((d) => {
             const addedSet = new Set(d.addedLines);
             const touchedSymbols = graph

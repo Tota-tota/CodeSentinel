@@ -136,6 +136,7 @@ export interface CodeReviewSuggestion {
 
 export interface DiffFile {
   filePath: string;
+  previousPath?: string;
   status: 'added' | 'modified' | 'deleted' | 'renamed';
   addedLines: number[];
   hunks: { startLine: number; lineCount: number }[];
