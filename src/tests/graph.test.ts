@@ -104,4 +104,27 @@ export function cycleB() { return 'ok' + (cycleA ? '' : ''); }
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('refreshes a file edited without changing its mtime or length', () => {
+    const repo = createTempRepo({ 'entry.ts': 'export function first() { return 1; }' });
+    const file = path.join(repo, 'entry.ts');
+    const stamp = new Date('2025-01-01T00:00:00Z');
+    fs.utimesSync(file, stamp, stamp);
+    const graph = new CodeGraph(repo);
+    try {
+      assert.equal(graph.indexRepository().indexedFiles, 1);
+      const original = fs.statSync(file);
+      fs.writeFileSync(file, 'export function next_() { return 2; }');
+      fs.utimesSync(file, stamp, stamp);
+      assert.equal(fs.statSync(file).mtimeMs, original.mtimeMs);
+      assert.equal(fs.statSync(file).size, original.size);
+      assert.equal(graph.indexRepository().indexedFiles, 1);
+      assert.equal(graph.searchSymbols('next_')[0]?.node.name, 'next_');
+      assert.equal(graph.searchSymbols('first').length, 0);
+      assert.equal(graph.indexRepository().skippedFiles, 1);
+    } finally {
+      graph.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

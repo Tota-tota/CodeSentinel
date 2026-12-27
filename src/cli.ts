@@ -9,7 +9,7 @@ import {
   formatTextReport,
   hasFailingFinding,
 } from './core/reviewer.js';
-import type { Severity } from './core/types.js';
+import type { FindingCategory, Severity } from './core/types.js';
 import { startMcpServer } from './mcp/server.js';
 import { startDashboardServer } from './server/dashboard.js';
 
@@ -29,18 +29,21 @@ Commands:
                                --diff <base...head>     Review a git ref range
                                --format <fmt>           text | json | markdown | sarif (default: text)
                                --llm                    Enable optional LLM review (OPENAI/GEMINI/ANTHROPIC key)
-                               --fail-on <sev>          Exit 1 on >= INFO|WARNING|ERROR|CRITICAL
+                               --fail-on <sev>          Exit 1 on any finding at or above this severity
+                               --fail-on-security <sev> Exit 1 on security findings at or above this severity
+                               --fail-on-quality <sev>  Exit 1 on code-quality findings at or above this severity
+                                                        Use INFO, WARNING, ERROR, or CRITICAL
                                --out <file>             Write output to file
   mcp [path]                 Run stdio MCP server for AI coding agents
   serve [path]               Start interactive Web Dashboard [--port 4321] [--host 127.0.0.1] [--in-memory]
   help                       Show this help text
 `;
 
-function parseFailOn(val?: string): Severity | undefined {
+function parseFailOn(val?: string, flag = '--fail-on'): Severity | undefined {
   if (!val) return undefined;
   const up = val.toUpperCase();
   if (up === 'INFO' || up === 'WARNING' || up === 'ERROR' || up === 'CRITICAL') return up;
-  throw new Error(`Invalid --fail-on value '${val}'. Expected INFO, WARNING, ERROR, or CRITICAL.`);
+  throw new Error(`Invalid ${flag} value '${val}'. Expected INFO, WARNING, ERROR, or CRITICAL.`);
 }
 
 function parseCliArgs() {
@@ -56,6 +59,8 @@ function parseCliArgs() {
       diff: { type: 'string' },
       format: { type: 'string', default: 'text' },
       'fail-on': { type: 'string' },
+      'fail-on-security': { type: 'string' },
+      'fail-on-quality': { type: 'string' },
       out: { type: 'string' },
       focus: { type: 'string' },
       limit: { type: 'string' },
@@ -198,7 +203,11 @@ async function reviewCommand(positionals: string[], values: CliOptions): Promise
   const repoDir = path.resolve(positionals[1] ?? '.');
   const mode = values.staged ? 'staged' : values.diff ? 'diff' : 'full';
   const format = (values.format ?? 'text').toLowerCase();
-  const failOn = parseFailOn(values['fail-on']);
+  const gates: { threshold?: Severity; category?: FindingCategory }[] = [
+    { threshold: parseFailOn(values['fail-on']) },
+    { threshold: parseFailOn(values['fail-on-security'], '--fail-on-security'), category: 'security' },
+    { threshold: parseFailOn(values['fail-on-quality'], '--fail-on-quality'), category: 'quality' },
+  ];
 
   const reviewer = new HybridReviewer();
   const report = await reviewer.review(repoDir, {
@@ -221,7 +230,7 @@ async function reviewCommand(positionals: string[], values: CliOptions): Promise
     console.log(output);
   }
 
-  if (hasFailingFinding(report.findings, failOn)) {
+  if (gates.some(({ threshold, category }) => hasFailingFinding(report.findings, threshold, category))) {
     process.exitCode = 1;
   }
 }

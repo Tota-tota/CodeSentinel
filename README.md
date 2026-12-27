@@ -42,7 +42,7 @@ flowchart LR
   - Custom regex rules & thresholds via `.codesentinel.json`.
   - Diff-only reviews (`--staged` or `--diff base...head`) that flag only changed lines.
   - Optional LLM enrichment (`--llm`) using compact graph-scoped prompts via native `fetch` (OpenAI-compatible / Ollama, Gemini, or Anthropic).
-  - CI gating (`--fail-on WARNING|ERROR|CRITICAL`) and **SARIF 2.1.0** export for compatible tools.
+  - Separate security and code-quality summaries with independent CI gates and **SARIF 2.1.0** export.
 - **Interactive offline Web Dashboard (`codesentinel serve`)**:
   - Force-directed HTML5 Canvas graph (zoom, pan, search, click node to highlight blast radius).
   - Filterable SAST findings table, architecture health panels, Mermaid exporter, and one-click Re-scan.
@@ -128,7 +128,7 @@ node dist/cli.js mcp .
 | `QUAL-003` | Technical Debt Marker (TODO/FIXME/HACK) | INFO | — |
 | `QUAL-004` | Debug Statement Leftover | INFO | — |
 
-Copy `.codesentinel.example.json` to `.codesentinel.json` in your repository root to customize ignored paths, complexity threshold, disabled rules, or custom regex rules.
+Copy `.codesentinel.example.json` to `.codesentinel.json` in your repository root to customize ignored paths, complexity threshold, disabled rules, or custom regex rules. Set a custom rule's `category` to `security` or `quality`. If omitted, rules with IDs starting with `SEC-` count as security and other rules count as quality.
 
 ## Engineering Trade-offs
 
@@ -137,18 +137,64 @@ Copy `.codesentinel.example.json` to `.codesentinel.json` in your repository roo
 - **Why `node:http` + `node:util` `parseArgs` instead of `express` + `commander`?** Eliminates unnecessary runtime dependencies and Express 4/5 type mismatches while keeping startup fast.
 - **Why a zero-bundler HTML5 Canvas dashboard?** Works 100% offline with zero build pipeline or CDN requests.
 
+## Review a change locally
+
+Run these commands from the built CodeSentinel repository in Bash or Git Bash. The example creates a disposable repository with a changed module and a dependent.
+
+```bash
+SENTINEL="$PWD"
+demo="$(mktemp -d)"
+cd "$demo"
+git init -b main
+git config user.name 'CodeSentinel Demo'
+git config user.email demo@example.com
+mkdir src
+printf 'export const score = 1;\n' > src/ratings.ts
+printf "import { score } from './ratings.js';\nexport const label = String(score);\n" > src/consumer.ts
+git add src
+git commit -m "Add ratings and its consumer"
+git switch -c demo/review
+printf 'export const score = 2;\n// TODO: document the scoring scale\n' > src/ratings.ts
+git add src/ratings.ts
+git commit -m "Adjust rating score"
+node "$SENTINEL/dist/cli.js" review . --diff main...HEAD --format markdown --out review.md --fail-on-security error
+node "$SENTINEL/dist/cli.js" diagram . --focus src/ratings.ts --out impact.mmd
+```
+
+`review.md` reports the TODO as a code-quality finding and lists `src/consumer.ts` in the blast radius. `impact.mmd` shows the same dependency as a Mermaid diagram. For a pull request, use the workflow below to generate and download the equivalent SARIF report.
+
 ## GitHub Actions
 
-The included workflows test Node.js 24 on Windows and Linux, build the Docker image, and save SARIF reports as workflow artifacts. Use the composite action in another repository after checking out the code:
+The included workflows test on Windows and Linux, check the Docker dashboard, and save SARIF reports as workflow artifacts. To review a pull request in another repository, add a workflow such as `.github/workflows/codesentinel.yml`.
 
 ```yaml
-- uses: actions/checkout@v4
-- uses: Tota-tota/CodeSentinel@v1.0.1
-  with:
-    path: .
-    out: reports/codesentinel.sarif
-    fail-on: critical
+name: CodeSentinel PR review
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: Tota-tota/CodeSentinel@v1.1.0
+        id: sentinel
+        with:
+          diff: ${{ github.event.pull_request.base.sha }}...HEAD
+          out: reports/codesentinel.sarif
+          fail-on: ''
+          fail-on-security: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.sentinel.outputs.report-path != '' }}
+        with:
+          name: codesentinel-review
+          path: ${{ steps.sentinel.outputs.report-path }}
 ```
+
+The workflow blocks security findings at `ERROR` or `CRITICAL`; code-quality findings appear in the artifact. Add `fail-on-quality: warning` to also block quality findings at `WARNING` or higher. Set `fail-on` to apply a shared threshold across both categories. When multiple thresholds are set, findings that meet any threshold fail the step.
 
 Repository analysis runs locally by default. When you opt in to LLM review, CodeSentinel sends a compact prompt containing findings, relevant code snippets, and diff context to the configured provider. Enable it only for repositories you can share with that provider.
 

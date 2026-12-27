@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { SentinelConfig, Severity } from './types.js';
+import type { FindingCategory, SASTFinding, SentinelConfig, Severity } from './types.js';
 
 export const DEFAULT_IGNORE = [
   'node_modules',
@@ -237,6 +237,11 @@ export function truncate(str: string, maxLen: number): string {
 
 export function escapeMermaidLabel(label: string): string {
   return label.replace(/["<>]/g, "'").replace(/[\r\n]+/g, ' ');
+}
+
+export function findingCategory(finding: Pick<SASTFinding, 'category' | 'ruleId'>): FindingCategory {
+  if (finding.category === 'security' || finding.category === 'quality') return finding.category;
+  return finding.ruleId.startsWith('SEC-') ? 'security' : 'quality';
 }
 
 export function severityRank(sev: Severity): number {

@@ -6,6 +6,7 @@
   "customRules": [
     {
       "id": "CUSTOM-001",
+      "category": "quality",
       "name": "Disallow sync sleep in app code",
       "pattern": "Atomics\\.wait\\s*\\(",
       "severity": "WARNING",

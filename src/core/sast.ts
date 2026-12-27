@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { CodeNode, CustomRuleConfig, SASTFinding, SentinelConfig, Severity } from './types.js';
+import type { CodeNode, CustomRuleConfig, FindingCategory, SASTFinding, SentinelConfig, Severity } from './types.js';
 import {
   DEFAULT_CONFIG,
+  findingCategory,
   isTestFile,
   loadConfig,
   severityRank,
@@ -13,6 +14,7 @@ import {
 } from './utils.js';
 
 interface BuiltInRule {
+  category?: FindingCategory;
   id: string;
   name: string;
   severity: Severity;
@@ -344,6 +346,7 @@ export class SASTEngine {
       .filter((node) => node.complexity > threshold && !isTestFile(node.filePath))
       .filter((node) => !onlyLines || this.touchesChangedLine(node, onlyLines.get(node.filePath)))
       .map((node) => ({
+        category: 'quality',
         ruleId: 'QUAL-002',
         ruleName: 'High Cyclomatic Complexity',
         filePath: node.filePath,
@@ -402,6 +405,7 @@ export class SASTEngine {
     return rule.check(ctx)
       .filter((hit) => !this.isSuppressed(ctx.rawLines, hit.line, rule.id))
       .map((hit) => ({
+        category: findingCategory({ ruleId: rule.id, category: rule.category }),
         ruleId: rule.id,
         ruleName: rule.name,
         severity: rule.severity,

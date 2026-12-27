@@ -19,6 +19,14 @@ inputs:
     description: 'Exit non-zero on findings >= INFO|WARNING|ERROR|CRITICAL'
     required: false
     default: 'CRITICAL'
+  fail-on-security:
+    description: 'Exit non-zero on security findings at or above this severity'
+    required: false
+    default: ''
+  fail-on-quality:
+    description: 'Exit non-zero on code-quality findings at or above this severity'
+    required: false
+    default: ''
   llm:
     description: 'Enable optional LLM enrichment (requires OPENAI_API_KEY, GEMINI_API_KEY, or ANTHROPIC_API_KEY)'
     required: false
@@ -53,10 +61,15 @@ runs:
         SENTINEL_DIFF: ${{ inputs.diff }}
         SENTINEL_FORMAT: ${{ inputs.format }}
         SENTINEL_FAIL_ON: ${{ inputs.fail-on }}
+        SENTINEL_FAIL_ON_SECURITY: ${{ inputs.fail-on-security }}
+        SENTINEL_FAIL_ON_QUALITY: ${{ inputs.fail-on-quality }}
         SENTINEL_LLM: ${{ inputs.llm }}
         SENTINEL_OUT: ${{ inputs.out }}
       run: |
-        args=(--format "$SENTINEL_FORMAT" --out "$SENTINEL_OUT" --fail-on "$SENTINEL_FAIL_ON")
+        args=(--format "$SENTINEL_FORMAT" --out "$SENTINEL_OUT")
+        if [[ -n "$SENTINEL_FAIL_ON" ]]; then args+=(--fail-on "$SENTINEL_FAIL_ON"); fi
+        if [[ -n "$SENTINEL_FAIL_ON_SECURITY" ]]; then args+=(--fail-on-security "$SENTINEL_FAIL_ON_SECURITY"); fi
+        if [[ -n "$SENTINEL_FAIL_ON_QUALITY" ]]; then args+=(--fail-on-quality "$SENTINEL_FAIL_ON_QUALITY"); fi
         if [[ -n "$SENTINEL_DIFF" ]]; then args+=(--diff "$SENTINEL_DIFF"); fi
         if [[ "$SENTINEL_LLM" == true ]]; then args+=(--llm); fi
         status=0

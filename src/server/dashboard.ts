@@ -266,6 +266,11 @@ const DASHBOARD_HTML = `<!doctype html>
   <section id="viewReview" class="hidden">
     <div class="card">
       <div class="row">
+        <select id="categoryFilter" style="width:145px">
+          <option value="">All categories</option>
+          <option value="security">Security</option>
+          <option value="quality">Code quality</option>
+        </select>
         <select id="sevFilter" style="width:160px">
           <option value="">All severities</option>
           <option value="CRITICAL">CRITICAL</option>
@@ -278,7 +283,7 @@ const DASHBOARD_HTML = `<!doctype html>
       </div>
       <div style="overflow:auto">
         <table>
-          <thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Finding</th><th>Fix</th></tr></thead>
+          <thead><tr><th>Category</th><th>Severity</th><th>Rule</th><th>Location</th><th>Finding</th><th>Fix</th></tr></thead>
           <tbody id="findingsBody"></tbody>
         </table>
       </div>
@@ -336,11 +341,12 @@ function renderStats() {
   const s = state.health.stats;
   const r = state.review;
   const items = [
-    ['Review Score', r.overallScore + ' (' + r.grade + ')', r.overallScore >= 80 ? 'var(--ok)' : r.overallScore >= 60 ? 'var(--warn)' : 'var(--err)'],
+    ['Combined score', r.overallScore + ' (' + r.grade + ')', r.overallScore >= 80 ? 'var(--ok)' : r.overallScore >= 60 ? 'var(--warn)' : 'var(--err)'],
     ['Files', s.totalFiles, 'var(--text)'],
     ['Symbols', s.totalNodes, 'var(--accent)'],
     ['Edges', s.totalEdges, 'var(--text)'],
-    ['Findings', r.findings.length, r.riskSummary.critical + r.riskSummary.error > 0 ? 'var(--err)' : 'var(--ok)'],
+    ['Security findings', countFindings(r.categorySummary.security), 'var(--text)'],
+    ['Quality findings', countFindings(r.categorySummary.quality), 'var(--text)'],
     ['Cycles', s.cyclesCount, s.cyclesCount > 0 ? 'var(--warn)' : 'var(--ok)'],
   ];
   for (const [label, val, color] of items) {
@@ -353,13 +359,19 @@ function renderStats() {
   }
 }
 
+function countFindings(counts) {
+  return Object.values(counts).reduce((total, count) => total + count, 0);
+}
+
 function renderFindings() {
   if (!state.review) return;
   const body = document.getElementById('findingsBody');
   body.replaceChildren();
+  const category = document.getElementById('categoryFilter').value;
   const sev = document.getElementById('sevFilter').value;
   const q = document.getElementById('ruleFilter').value.trim().toLowerCase();
   const filtered = state.review.findings.filter(f =>
+    (!category || f.category === category) &&
     (!sev || f.severity === sev) &&
     (!q || (f.filePath + ' ' + f.ruleId + ' ' + f.message).toLowerCase().includes(q))
   );
@@ -368,6 +380,7 @@ function renderFindings() {
     (state.review.llmUsed ? state.review.llmProvider : 'deterministic');
   for (const f of filtered) {
     const tr = el('tr');
+    tr.appendChild(el('td', null, f.category === 'security' ? 'Security' : 'Code quality'));
     const tdSev = el('td');
     tdSev.appendChild(el('span', { class: 'badge sev-' + f.severity }, f.severity));
     tr.appendChild(tdSev);
@@ -386,6 +399,7 @@ function renderFindings() {
   }
 }
 
+document.getElementById('categoryFilter').addEventListener('change', renderFindings);
 document.getElementById('sevFilter').addEventListener('change', renderFindings);
 document.getElementById('ruleFilter').addEventListener('input', renderFindings);
 
