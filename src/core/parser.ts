@@ -4,6 +4,16 @@ import ts from 'typescript';
 import type { CodeEdge, CodeNode, ParsedFile } from './types.js';
 import { lineNumberAt, stripCommentsAndStrings, toPosix, truncate } from './utils.js';
 
+type AddEdge = (sourceId: string, targetId: string, type: CodeEdge['type'], line: number) => void;
+type PythonClass = { id: string; name: string; indent: number };
+
+function pythonImports(line: string): string[] | undefined {
+  const fromImport = line.match(/^\s*from\s+([a-zA-Z0-9_.]+)\s+import\s+/);
+  if (fromImport) return [fromImport[1]];
+  const plainImport = line.match(/^\s*import\s+([a-zA-Z0-9_.,\s]+)/);
+  return plainImport?.[1].split(',').map((module) => module.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
+}
+
 const SQL_TABLE_REF_REGEX =
   /\b(?:FROM|JOIN|INTO|UPDATE)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/gi;
 const SQL_KEYWORDS = new Set([
@@ -418,7 +428,7 @@ export class CodeParser {
       edges.push({ sourceId, targetId, type, line });
     };
 
-    let currentClass: { id: string; name: string; indent: number } | undefined;
+    let currentClass: PythonClass | undefined;
 
     for (let i = 0; i < rawLines.length; i++) {
       const line = rawLines[i];
@@ -431,25 +441,16 @@ export class CodeParser {
         currentClass = undefined;
       }
 
-      // Imports
-      const fromImport = line.match(/^\s*from\s+([a-zA-Z0-9_.]+)\s+import\s+/);
-      if (fromImport) {
-        addEdge(filePath, fromImport[1], 'imports', lineNum);
-        continue;
-      }
-      const plainImport = line.match(/^\s*import\s+([a-zA-Z0-9_.,\s]+)/);
-      if (plainImport) {
-        for (const mod of plainImport[1].split(',')) {
-          const clean = mod.trim().split(/\s+as\s+/)[0].trim();
-          if (clean) addEdge(filePath, clean, 'imports', lineNum);
-        }
+      const imports = pythonImports(line);
+      if (imports) {
+        for (const module of imports) addEdge(filePath, module, 'imports', lineNum);
         continue;
       }
 
       // FastAPI / Flask route decorators
       const routeMatch = line.match(/^\s*@[a-zA-Z0-9_]+\.(get|post|put|delete|patch|route)\s*\(\s*['"]([^'"]+)['"]/i);
       if (routeMatch) {
-        const verb = routeMatch[1].toUpperCase() === 'ROUTE' ? 'ROUTE' : routeMatch[1].toUpperCase();
+        const verb = routeMatch[1].toUpperCase();
         const route = routeMatch[2];
         nodes.push({
           id: `${filePath}:ENDPOINT:${verb}:${route}`,
@@ -464,59 +465,72 @@ export class CodeParser {
         continue;
       }
 
-      // Class definition
-      const classMatch = line.match(/^(\s*)class\s+([a-zA-Z0-9_]+)(?:\(([^)]*)\))?\s*:/);
-      if (classMatch) {
-        const name = classMatch[2];
-        const bases = classMatch[3]?.split(',').map((b) => b.trim()).filter(Boolean) ?? [];
-        const classId = `${filePath}:${name}`;
-        const endLine = this.estimateIndentedEndLine(rawLines, i);
-        nodes.push({
-          id: classId,
-          filePath,
-          name,
-          type: 'class',
-          startLine: lineNum,
-          endLine,
-          exported: !name.startsWith('_'),
-          complexity: 1,
-        });
-        for (const base of bases) {
-          addEdge(classId, `TYPE:${base}`, 'extends', lineNum);
-        }
-        currentClass = { id: classId, name, indent };
+      const classNode = this.parsePythonClass(filePath, rawLines, i, addEdge);
+      if (classNode) {
+        nodes.push(classNode);
+        currentClass = { id: classNode.id, name: classNode.name, indent };
         continue;
       }
 
       // Function / method definition
       const defMatch = line.match(/^(\s*)(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\(/);
       if (defMatch) {
-        const name = defMatch[2];
-        const endLine = this.estimateIndentedEndLine(rawLines, i);
-        const bodyClean = cleanLines.slice(i + 1, endLine).join('\n');
-        const bodyRaw = rawLines.slice(i + 1, endLine).join('\n');
-        const complexity = this.computeBranchComplexity(bodyClean, 'python');
-        const isMethod = currentClass && indent > currentClass.indent;
-        const id = isMethod ? `${currentClass!.id}.${name}` : `${filePath}:${name}`;
-
-        nodes.push({
-          id,
-          filePath,
-          name: isMethod ? `${currentClass!.name}.${name}` : name,
-          type: isMethod ? 'method' : 'function',
-          startLine: lineNum,
-          endLine,
-          exported: !name.startsWith('_'),
-          complexity,
-        });
-        if (isMethod) addEdge(currentClass!.id, id, 'defines', lineNum);
-
-        this.extractTextCalls(bodyClean, id, lineNum, addEdge);
-        this.extractSqlRefs(bodyRaw, id, lineNum, addEdge);
+        nodes.push(this.parsePythonFunction(filePath, defMatch[2], rawLines, cleanLines, i, currentClass, addEdge));
       }
     }
 
     return { nodes, edges };
+  }
+
+  private parsePythonClass(filePath: string, rawLines: string[], index: number, addEdge: AddEdge): CodeNode | undefined {
+    const match = rawLines[index].match(/^\s*class\s+([a-zA-Z0-9_]+)(?:\(([^)]*)\))?\s*:/);
+    if (!match) return;
+    const name = match[1];
+    const bases = match[2]?.split(',').map((base) => base.trim()).filter(Boolean) ?? [];
+    const id = `${filePath}:${name}`;
+    const startLine = index + 1;
+    for (const base of bases) addEdge(id, `TYPE:${base}`, 'extends', startLine);
+    return {
+      id,
+      filePath,
+      name,
+      type: 'class',
+      startLine,
+      endLine: this.estimateIndentedEndLine(rawLines, index),
+      exported: !name.startsWith('_'),
+      complexity: 1,
+    };
+  }
+
+  private parsePythonFunction(
+    filePath: string,
+    name: string,
+    rawLines: string[],
+    cleanLines: string[],
+    index: number,
+    owner: PythonClass | undefined,
+    addEdge: AddEdge,
+  ): CodeNode {
+    const lineNum = index + 1;
+    const endLine = this.estimateIndentedEndLine(rawLines, index);
+    const bodyClean = cleanLines.slice(lineNum, endLine).join('\n');
+    const bodyRaw = rawLines.slice(lineNum, endLine).join('\n');
+    const id = owner ? `${owner.id}.${name}` : `${filePath}:${name}`;
+
+    if (owner) addEdge(owner.id, id, 'defines', lineNum);
+    this.extractTextCalls(bodyClean, id, lineNum, addEdge);
+    this.extractSqlRefs(bodyRaw, id, lineNum, addEdge);
+
+    return {
+      id,
+      filePath,
+      name: owner ? `${owner.name}.${name}` : name,
+      type: owner ? 'method' : 'function',
+      startLine: lineNum,
+      endLine,
+      exported: !name.startsWith('_'),
+      complexity: this.computeBranchComplexity(bodyClean, 'python'),
+    };
   }
 
   private parseGo(filePath: string, content: string): ParsedFile {
@@ -643,7 +657,7 @@ export class CodeParser {
     cleanBody: string,
     ownerId: string,
     baseLine: number,
-    addEdge: (src: string, dst: string, type: CodeEdge['type'], line: number) => void,
+    addEdge: AddEdge,
   ): void {
     const callRegex = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g;
     let m: RegExpExecArray | null;
@@ -659,7 +673,7 @@ export class CodeParser {
     text: string,
     ownerId: string,
     line: number,
-    addEdge: (src: string, dst: string, type: CodeEdge['type'], line: number) => void,
+    addEdge: AddEdge,
   ): void {
     if (!/\b(SELECT|INSERT|UPDATE|DELETE)\b/i.test(text)) return;
     SQL_TABLE_REF_REGEX.lastIndex = 0;

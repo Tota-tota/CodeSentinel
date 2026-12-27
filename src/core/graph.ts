@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { CodeParser } from './parser.js';
 import type {
   ArchitectureHealth,
@@ -11,6 +11,7 @@ import type {
   EdgeType,
   GraphStats,
   IndexSummary,
+  ParsedFile,
   SearchHit,
   SentinelConfig,
 } from './types.js';
@@ -38,6 +39,21 @@ const ENTRYPOINT_NAMES = new Set([
   'createApp',
   'createServer',
 ]);
+
+interface IndexStatements {
+  delNodes: StatementSync;
+  delEdges: StatementSync;
+  delFile: StatementSync;
+  upsertFile: StatementSync;
+  insNode: StatementSync;
+  insEdge: StatementSync;
+}
+
+interface IndexedFile extends Record<string, string | number> {
+  file_path: string;
+  hash: string;
+  mtime_ms: number;
+}
 
 export class CodeGraph {
   private readonly db: DatabaseSync;
@@ -126,92 +142,26 @@ export class CodeGraph {
   public indexRepository(force = false): IndexSummary {
     const start = Date.now();
     const diskFiles = walkSourceFiles(this.rootDir, this.config);
-    const existingRows = this.db
-      .prepare('SELECT file_path, hash, mtime_ms FROM files')
-      .all() as { file_path: string; hash: string; mtime_ms: number }[];
-    const existingMap = new Map(existingRows.map((r) => [r.file_path, r]));
-    const diskRelSet = new Set<string>();
-
+    const existingRows = this.db.prepare('SELECT file_path, hash, mtime_ms FROM files').all() as IndexedFile[];
+    const existing = new Map(existingRows.map((row) => [row.file_path, row]));
+    const files = diskFiles.map((absPath) => ({ absPath, relPath: toPosix(path.relative(this.rootDir, absPath)) }));
+    const diskPaths = new Set(files.map(({ relPath }) => relPath));
+    const statements = this.prepareIndexStatements();
     let indexedFiles = 0;
-    let skippedFiles = 0;
     let removedFiles = 0;
-
-    const delNodes = this.db.prepare('DELETE FROM nodes WHERE file_path = ?');
-    const delEdges = this.db.prepare('DELETE FROM edges WHERE file_path = ?');
-    const delFile = this.db.prepare('DELETE FROM files WHERE file_path = ?');
-    const upsertFile = this.db.prepare(
-      'INSERT OR REPLACE INTO files (file_path, hash, mtime_ms, language) VALUES (?, ?, ?, ?)',
-    );
-    const insNode = this.db.prepare(
-      `INSERT OR REPLACE INTO nodes
-       (id, file_path, name, type, start_line, end_line, exported, complexity, docstring)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const insEdge = this.db.prepare(
-      'INSERT INTO edges (file_path, source_id, target_id, type, line) VALUES (?, ?, ?, ?, ?)',
-    );
 
     this.db.exec('BEGIN');
     try {
-      for (const absPath of diskFiles) {
-        const relPath = toPosix(path.relative(this.rootDir, absPath));
-        diskRelSet.add(relPath);
-
-        let stat: fs.Stats;
-        let content: string;
-        try {
-          stat = fs.statSync(absPath);
-          const prev = existingMap.get(relPath);
-          if (!force && prev && Math.abs(prev.mtime_ms - stat.mtimeMs) < 1) {
-            skippedFiles++;
-            continue;
-          }
-          content = fs.readFileSync(absPath, 'utf-8');
-        } catch {
-          skippedFiles++;
-          continue;
-        }
-
-        const hash = sha256(content);
-        const prev = existingMap.get(relPath);
-        if (!force && prev && prev.hash === hash) {
-          upsertFile.run(relPath, hash, stat.mtimeMs, detectLanguage(relPath));
-          skippedFiles++;
-          continue;
-        }
-
-        delNodes.run(relPath);
-        delEdges.run(relPath);
-
-        const parsed = this.parser.parseContent(relPath, content);
-        for (const n of parsed.nodes) {
-          insNode.run(
-            n.id,
-            n.filePath,
-            n.name,
-            n.type,
-            n.startLine,
-            n.endLine,
-            n.exported ? 1 : 0,
-            n.complexity,
-            n.docstring ?? null,
-          );
-        }
-        for (const e of parsed.edges) {
-          insEdge.run(relPath, e.sourceId, e.targetId, e.type, e.line);
-        }
-
-        upsertFile.run(relPath, hash, stat.mtimeMs, detectLanguage(relPath));
-        indexedFiles++;
+      for (const { absPath, relPath } of files) {
+        if (this.indexFile(absPath, relPath, force ? undefined : existing.get(relPath), statements)) indexedFiles++;
       }
 
-      for (const oldPath of existingMap.keys()) {
-        if (!diskRelSet.has(oldPath)) {
-          delNodes.run(oldPath);
-          delEdges.run(oldPath);
-          delFile.run(oldPath);
-          removedFiles++;
-        }
+      for (const oldPath of existing.keys()) {
+        if (diskPaths.has(oldPath)) continue;
+        statements.delNodes.run(oldPath);
+        statements.delEdges.run(oldPath);
+        statements.delFile.run(oldPath);
+        removedFiles++;
       }
 
       this.db.exec('COMMIT');
@@ -226,13 +176,69 @@ export class CodeGraph {
     return {
       rootDir: this.rootDir,
       indexedFiles,
-      skippedFiles,
+      skippedFiles: files.length - indexedFiles,
       removedFiles,
       totalFiles: this.filesSet.size,
       totalNodes: this.nodesById.size,
       totalEdges: this.resolvedEdges.length,
       durationMs: Date.now() - start,
     };
+  }
+
+  private prepareIndexStatements(): IndexStatements {
+    return {
+      delNodes: this.db.prepare('DELETE FROM nodes WHERE file_path = ?'),
+      delEdges: this.db.prepare('DELETE FROM edges WHERE file_path = ?'),
+      delFile: this.db.prepare('DELETE FROM files WHERE file_path = ?'),
+      upsertFile: this.db.prepare(
+        'INSERT OR REPLACE INTO files (file_path, hash, mtime_ms, language) VALUES (?, ?, ?, ?)',
+      ),
+      insNode: this.db.prepare(
+        `INSERT OR REPLACE INTO nodes
+         (id, file_path, name, type, start_line, end_line, exported, complexity, docstring)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      insEdge: this.db.prepare(
+        'INSERT INTO edges (file_path, source_id, target_id, type, line) VALUES (?, ?, ?, ?, ?)',
+      ),
+    };
+  }
+
+  private indexFile(
+    absPath: string,
+    relPath: string,
+    previous: IndexedFile | undefined,
+    statements: IndexStatements,
+  ): boolean {
+    let mtime: number;
+    let content: string;
+    try {
+      mtime = fs.statSync(absPath).mtimeMs;
+      if (previous && Math.abs(previous.mtime_ms - mtime) < 1) return false;
+      content = fs.readFileSync(absPath, 'utf-8');
+    } catch {
+      return false;
+    }
+
+    const hash = sha256(content);
+    const changed = previous?.hash !== hash;
+    if (changed) this.replaceFileSymbols(relPath, this.parser.parseContent(relPath, content), statements);
+    statements.upsertFile.run(relPath, hash, mtime, detectLanguage(relPath));
+    return changed;
+  }
+
+  private replaceFileSymbols(relPath: string, parsed: ParsedFile, statements: IndexStatements): void {
+    statements.delNodes.run(relPath);
+    statements.delEdges.run(relPath);
+    for (const node of parsed.nodes) {
+      statements.insNode.run(
+        node.id, node.filePath, node.name, node.type, node.startLine, node.endLine,
+        node.exported ? 1 : 0, node.complexity, node.docstring ?? null,
+      );
+    }
+    for (const edge of parsed.edges) {
+      statements.insEdge.run(relPath, edge.sourceId, edge.targetId, edge.type, edge.line);
+    }
   }
 
   private ensureCache(): void {
@@ -357,44 +363,38 @@ export class CodeGraph {
       this.pushResolvedEdge(edge);
     };
 
-    // Pass 2: Resolve calls, extends/implements, defines, queries
     for (const edge of this.rawEdges) {
-      if (edge.type === 'imports') continue;
-
-      if (edge.type === 'defines') {
-        if (this.nodesById.has(edge.sourceId) && this.nodesById.has(edge.targetId)) {
-          addUniqueEdge(edge);
-        }
-        continue;
-      }
-
-      const sourceFile = this.nodesById.get(edge.sourceId)?.filePath ?? edge.sourceId;
-
-      if (edge.type === 'queries' && edge.targetId.startsWith('TABLE:')) {
-        const tblName = edge.targetId.slice(6).toLowerCase();
-        const targets = tablesByName.get(tblName) ?? [];
-        for (const t of targets) {
-          addUniqueEdge({ sourceId: edge.sourceId, targetId: t.id, type: 'queries', line: edge.line });
-        }
-        continue;
-      }
-
-      if (edge.targetId.startsWith('CALL:') || edge.targetId.startsWith('TYPE:')) {
-        const symbolName = edge.targetId.slice(5);
-        const candidates = nodesBySimpleName.get(symbolName) ?? [];
-        if (candidates.length === 0) continue;
-
-        const target = this.pickBestTarget(sourceFile, candidates, edge.type === 'calls');
-        if (target && target.id !== edge.sourceId) {
-          addUniqueEdge({ sourceId: edge.sourceId, targetId: target.id, type: edge.type, line: edge.line });
-        }
-        continue;
-      }
-
-      if (this.nodesById.has(edge.targetId)) {
-        addUniqueEdge(edge);
+      for (const targetId of this.findEdgeTargets(edge, nodesBySimpleName, tablesByName)) {
+        addUniqueEdge({ ...edge, targetId });
       }
     }
+  }
+
+  private findEdgeTargets(
+    edge: CodeEdge,
+    nodesBySimpleName: Map<string, CodeNode[]>,
+    tablesByName: Map<string, CodeNode[]>,
+  ): string[] {
+    if (edge.type === 'imports') return [];
+    if (edge.type === 'defines') {
+      return this.nodesById.has(edge.sourceId) && this.nodesById.has(edge.targetId) ? [edge.targetId] : [];
+    }
+    if (edge.type === 'queries' && edge.targetId.startsWith('TABLE:')) {
+      const tableName = edge.targetId.slice(6).toLowerCase();
+      return (tablesByName.get(tableName) ?? []).map((table) => table.id);
+    }
+    if (edge.targetId.startsWith('CALL:') || edge.targetId.startsWith('TYPE:')) {
+      const target = this.findSymbolTarget(edge, nodesBySimpleName);
+      return target ? [target.id] : [];
+    }
+    return this.nodesById.has(edge.targetId) ? [edge.targetId] : [];
+  }
+
+  private findSymbolTarget(edge: CodeEdge, nodesBySimpleName: Map<string, CodeNode[]>): CodeNode | undefined {
+    const candidates = nodesBySimpleName.get(edge.targetId.slice(5));
+    if (!candidates) return;
+    const sourceFile = this.nodesById.get(edge.sourceId)?.filePath ?? edge.sourceId;
+    return this.pickBestTarget(sourceFile, candidates, edge.type === 'calls');
   }
 
   private pushResolvedEdge(edge: CodeEdge): void {
@@ -542,41 +542,10 @@ export class CodeGraph {
   public analyzeBlastRadius(targetQuery: string, maxDepth = 5): BlastRadiusResult {
     this.ensureCache();
 
-    let startId: string | undefined;
-    let targetSymbol = targetQuery;
-    let filePath = '';
-
-    const exactNode = this.nodesById.get(targetQuery);
-    if (exactNode) {
-      startId = exactNode.id;
-      targetSymbol = exactNode.name;
-      filePath = exactNode.filePath;
-    } else if (this.filesSet.has(toPosix(targetQuery))) {
-      startId = toPosix(targetQuery);
-      filePath = startId;
-      targetSymbol = startId;
-    } else {
-      const norm = toPosix(targetQuery).toLowerCase();
-      const matched = Array.from(this.nodesById.values()).find(
-        (n) => n.name.toLowerCase() === norm || n.id.toLowerCase().endsWith(`:${norm}`),
-      );
-      if (matched) {
-        startId = matched.id;
-        targetSymbol = matched.name;
-        filePath = matched.filePath;
-      } else {
-        const partial = this.searchSymbols(targetQuery, 1)[0]?.node;
-        if (partial) {
-          startId = partial.id;
-          targetSymbol = partial.name;
-          filePath = partial.filePath;
-        }
-      }
-    }
-
-    if (!startId) {
+    const { id: startId, name: targetSymbol, filePath } = this.resolveBlastTarget(targetQuery);
+    if (!filePath) {
       return {
-        targetId: targetQuery,
+        targetId: startId,
         targetSymbol,
         filePath,
         affectedSymbols: [],
@@ -594,69 +563,35 @@ export class CodeGraph {
     const affectedSymbols: BlastRadiusImpact[] = [];
     const affectedFilesSet = new Set<string>();
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
+    const startingImporters = filePath === startId
+      ? []
+      : (this.reverseEdges.get(filePath) ?? []).filter((edge) => edge.type === 'imports');
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i];
       if (current.distance >= maxDepth) continue;
 
       const incoming = this.reverseEdges.get(current.id) ?? [];
-      // A symbol can affect callers and modules that import its defining file.
-      const importers = current.distance === 0 && filePath !== startId
-        ? (this.reverseEdges.get(filePath) ?? []).filter((edge) => edge.type === 'imports')
-        : [];
-      for (const edge of [...incoming, ...importers]) {
+      const edges = i === 0 ? [...incoming, ...startingImporters] : incoming;
+      for (const edge of edges) {
         if (visited.has(edge.sourceId)) continue;
         visited.add(edge.sourceId);
-
-        const nextPath = [...current.path, edge.sourceId];
-        const nextEdgeTypes = [...current.edgeTypes, edge.type];
-        const node = this.nodesById.get(edge.sourceId);
-
-        if (node) {
-          affectedSymbols.push({
-            node,
-            distance: current.distance + 1,
-            path: nextPath,
-            edgeTypes: nextEdgeTypes,
-          });
-          affectedFilesSet.add(node.filePath);
-        } else if (this.filesSet.has(edge.sourceId)) {
-          affectedFilesSet.add(edge.sourceId);
-          affectedSymbols.push({
-            node: {
-              id: edge.sourceId,
-              filePath: edge.sourceId,
-              name: path.posix.basename(edge.sourceId),
-              type: 'file',
-              startLine: 1,
-              endLine: 1,
-              exported: true,
-              complexity: 1,
-            },
-            distance: current.distance + 1,
-            path: nextPath,
-            edgeTypes: nextEdgeTypes,
-          });
-        }
-
-        queue.push({
+        const next = {
           id: edge.sourceId,
           distance: current.distance + 1,
-          path: nextPath,
-          edgeTypes: nextEdgeTypes,
-        });
+          path: [...current.path, edge.sourceId],
+          edgeTypes: [...current.edgeTypes, edge.type],
+        };
+        queue.push(next);
+
+        const node = this.getImpactNode(next.id);
+        if (!node) continue;
+        affectedSymbols.push({ node, distance: next.distance, path: next.path, edgeTypes: next.edgeTypes });
+        affectedFilesSet.add(node.filePath);
       }
     }
 
-    if (filePath) affectedFilesSet.delete(filePath);
+    affectedFilesSet.delete(filePath);
     const totalImpactCount = affectedSymbols.length;
-    const riskLevel =
-      totalImpactCount >= 12
-        ? 'CRITICAL'
-        : totalImpactCount >= 6
-          ? 'HIGH'
-          : totalImpactCount >= 2
-            ? 'MEDIUM'
-            : 'LOW';
 
     return {
       targetId: startId,
@@ -665,7 +600,38 @@ export class CodeGraph {
       affectedSymbols: affectedSymbols.sort((a, b) => a.distance - b.distance),
       affectedFiles: Array.from(affectedFilesSet).sort(),
       totalImpactCount,
-      riskLevel,
+      riskLevel: blastRiskLevel(totalImpactCount),
+    };
+  }
+
+  private resolveBlastTarget(query: string): Pick<CodeNode, 'id' | 'name' | 'filePath'> {
+    const exact = this.nodesById.get(query);
+    if (exact) return exact;
+    const relativePath = toPosix(query);
+    if (this.filesSet.has(relativePath)) {
+      return { id: relativePath, name: relativePath, filePath: relativePath };
+    }
+
+    const normalized = relativePath.toLowerCase();
+    const named = Array.from(this.nodesById.values()).find(
+      (node) => node.name.toLowerCase() === normalized || node.id.toLowerCase().endsWith(`:${normalized}`),
+    );
+    return named ?? this.searchSymbols(query, 1)[0]?.node ?? { id: query, name: query, filePath: '' };
+  }
+
+  private getImpactNode(id: string): BlastRadiusImpact['node'] | undefined {
+    const node = this.nodesById.get(id);
+    if (node) return node;
+    if (!this.filesSet.has(id)) return;
+    return {
+      id,
+      filePath: id,
+      name: path.posix.basename(id),
+      type: 'file',
+      startLine: 1,
+      endLine: 1,
+      exported: true,
+      complexity: 1,
     };
   }
 
@@ -797,59 +763,20 @@ export class CodeGraph {
     if (tokens.length === 0) return [];
 
     const nodes = Array.from(this.nodesById.values());
-    const df = new Map<string, number>();
-    for (const t of tokens) {
-      let count = 0;
-      for (const n of nodes) {
-        const hay = `${n.name} ${n.filePath} ${n.type} ${n.docstring ?? ''}`.toLowerCase();
-        if (hay.includes(t)) count++;
-      }
-      df.set(t, count);
-    }
+    const documents = nodes.map((node) => (
+      `${node.name} ${node.filePath} ${node.type} ${node.docstring ?? ''}`.toLowerCase()
+    ));
+    const terms = tokens.map((token) => {
+      const frequency = documents.filter((document) => document.includes(token)).length;
+      const weight = Math.log(1 + (nodes.length - frequency + 0.5) / (frequency + 0.5));
+      return { token, weight };
+    });
 
-    const total = Math.max(nodes.length, 1);
     const hits: SearchHit[] = [];
-
-    for (const n of nodes) {
-      const nameLow = n.name.toLowerCase();
-      const fileLow = n.filePath.toLowerCase();
-      const docLow = (n.docstring ?? '').toLowerCase();
-      let score = 0;
-      const matchedOn = new Set<string>();
-
-      for (const t of tokens) {
-        const idf = Math.log(1 + (total - (df.get(t) ?? 0) + 0.5) / ((df.get(t) ?? 0) + 0.5));
-        if (nameLow === t || nameLow.endsWith(`.${t}`)) {
-          score += 8 * idf;
-          matchedOn.add('name');
-        } else if (nameLow.includes(t)) {
-          score += 4 * idf;
-          matchedOn.add('name');
-        }
-        if (fileLow.includes(t)) {
-          score += 1.5 * idf;
-          matchedOn.add('file');
-        }
-        if (n.type.toLowerCase() === t) {
-          score += 1.5 * idf;
-          matchedOn.add('type');
-        }
-        if (docLow.includes(t)) {
-          score += 1.0 * idf;
-          matchedOn.add('doc');
-        }
-      }
-
-      if (score > 0) {
-        if (n.exported) score *= 1.1;
-        hits.push({
-          node: n,
-          score: Number(score.toFixed(2)),
-          matchedOn: Array.from(matchedOn),
-        });
-      }
+    for (const node of nodes) {
+      const hit = scoreSymbol(node, terms);
+      if (hit) hits.push(hit);
     }
-
     return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
@@ -858,38 +785,42 @@ export class CodeGraph {
    */
   public generateMermaidDiagram(focus?: string, maxNodes = 40): string {
     this.ensureCache();
+    return focus ? this.generateFocusedDiagram(focus, maxNodes) : this.generateModuleDiagram(maxNodes);
+  }
+
+  private generateFocusedDiagram(focus: string, maxNodes: number): string {
     const lines: string[] = ['flowchart LR'];
-
-    if (focus) {
-      const blast = this.analyzeBlastRadius(focus, 3);
-      const nodeIds = new Set<string>([blast.targetId]);
-      for (const a of blast.affectedSymbols.slice(0, maxNodes - 1)) {
-        nodeIds.add(a.node.id);
-      }
-
-      const idMap = new Map<string, string>();
-      let idx = 0;
-      for (const id of nodeIds) {
-        const safeId = `n${idx++}`;
-        idMap.set(id, safeId);
-        const node = this.nodesById.get(id);
-        const label = escapeMermaidLabel(node ? `${node.name} (${path.posix.basename(node.filePath)})` : id);
-        lines.push(`  ${safeId}["${label}"]`);
-      }
-
-      for (const a of blast.affectedSymbols) {
-        if (a.path.length < 2) continue;
-        const fromId = idMap.get(a.path[a.path.length - 1]);
-        const toId = idMap.get(a.path[a.path.length - 2]);
-        const edgeLabel = a.edgeTypes[a.edgeTypes.length - 1] ?? 'uses';
-        if (fromId && toId) {
-          lines.push(`  ${fromId} -->|${edgeLabel}| ${toId}`);
-        }
-      }
-
-      return lines.join('\n');
+    const blast = this.analyzeBlastRadius(focus, 3);
+    const nodeIds = new Set<string>([blast.targetId]);
+    for (const a of blast.affectedSymbols.slice(0, maxNodes - 1)) {
+      nodeIds.add(a.node.id);
     }
 
+    const idMap = new Map<string, string>();
+    let idx = 0;
+    for (const id of nodeIds) {
+      const safeId = `n${idx++}`;
+      idMap.set(id, safeId);
+      const node = this.nodesById.get(id);
+      const label = escapeMermaidLabel(node ? `${node.name} (${path.posix.basename(node.filePath)})` : id);
+      lines.push(`  ${safeId}["${label}"]`);
+    }
+
+    for (const a of blast.affectedSymbols) {
+      if (a.path.length < 2) continue;
+      const fromId = idMap.get(a.path[a.path.length - 1]);
+      const toId = idMap.get(a.path[a.path.length - 2]);
+      const edgeLabel = a.edgeTypes[a.edgeTypes.length - 1] ?? 'uses';
+      if (fromId && toId) {
+        lines.push(`  ${fromId} -->|${edgeLabel}| ${toId}`);
+      }
+    }
+
+    return lines.join('\n');
+  }
+
+  private generateModuleDiagram(maxNodes: number): string {
+    const lines: string[] = ['flowchart LR'];
     // Module-level import diagram
     const files = Array.from(this.filesSet).sort().slice(0, maxNodes);
     const allowed = new Set(files);
@@ -947,4 +878,45 @@ export class CodeGraph {
 
     return { nodes: allNodes, edges, fileGraph: { files, links } };
   }
+}
+
+
+function blastRiskLevel(count: number): BlastRadiusResult['riskLevel'] {
+  if (count >= 12) return 'CRITICAL';
+  if (count >= 6) return 'HIGH';
+  return count >= 2 ? 'MEDIUM' : 'LOW';
+}
+
+function scoreSymbol(node: CodeNode, terms: { token: string; weight: number }[]): SearchHit | undefined {
+  const name = node.name.toLowerCase();
+  const file = node.filePath.toLowerCase();
+  const doc = (node.docstring ?? '').toLowerCase();
+  const matchedOn = new Set<string>();
+  let score = 0;
+
+  for (const { token, weight } of terms) {
+    if (name === token || name.endsWith(`.${token}`)) {
+      score += 8 * weight;
+      matchedOn.add('name');
+    } else if (name.includes(token)) {
+      score += 4 * weight;
+      matchedOn.add('name');
+    }
+    if (file.includes(token)) {
+      score += 1.5 * weight;
+      matchedOn.add('file');
+    }
+    if (node.type.toLowerCase() === token) {
+      score += 1.5 * weight;
+      matchedOn.add('type');
+    }
+    if (doc.includes(token)) {
+      score += weight;
+      matchedOn.add('doc');
+    }
+  }
+
+  if (score === 0) return;
+  if (node.exported) score *= 1.1;
+  return { node, score: Number(score.toFixed(2)), matchedOn: Array.from(matchedOn) };
 }

@@ -25,6 +25,25 @@ export interface CompactPromptBundle {
   stats: PromptContextStats;
 }
 
+type LLMReview = { provider: string; suggestions: CodeReviewSuggestion[] };
+
+function reviewDiff(rootDir: string, mode: ReviewReport['mode'], diffRef?: string): {
+  diffFiles: DiffFile[];
+  onlyLines?: Map<string, Set<number>>;
+} {
+  if (mode !== 'staged' && mode !== 'diff') return { diffFiles: [] };
+  if (!isGitRepository(rootDir)) throw new Error(`Not a git repository: ${rootDir}`);
+
+  const diffFiles = mode === 'staged'
+    ? getStagedDiff(rootDir)
+    : getRefDiff(rootDir, diffRef ?? 'HEAD~1...HEAD');
+  const onlyLines = new Map(
+    diffFiles.filter((file) => file.status !== 'deleted')
+      .map((file) => [file.filePath, new Set(file.addedLines)] as const),
+  );
+  return { diffFiles, onlyLines };
+}
+
 export class HybridReviewer {
   private readonly sast = new SASTEngine();
 
@@ -37,21 +56,7 @@ export class HybridReviewer {
       graph.indexRepository();
       const health = graph.getArchitectureHealth();
 
-      let diffFiles: DiffFile[] = [];
-      let onlyLines: Map<string, Set<number>> | undefined;
-
-      if (mode === 'staged' || mode === 'diff') {
-        if (!isGitRepository(rootDir)) {
-          throw new Error(`Not a git repository: ${rootDir}`);
-        }
-        diffFiles = mode === 'staged' ? getStagedDiff(rootDir) : getRefDiff(rootDir, options.diffRef ?? 'HEAD~1...HEAD');
-        onlyLines = new Map<string, Set<number>>();
-        for (const df of diffFiles) {
-          if (df.status === 'deleted') continue;
-          onlyLines.set(df.filePath, new Set(df.addedLines));
-        }
-      }
-
+      const { diffFiles, onlyLines } = reviewDiff(rootDir, mode, options.diffRef);
       const findings = this.sast.scanRepository(rootDir, {
         config: graph.getConfig(),
         onlyLines,
@@ -81,17 +86,8 @@ export class HybridReviewer {
       }));
 
       const contextBundle = this.buildCompactPrompt(findings, blastRadiusSummary, diffFiles);
-      let llmUsed = false;
-      let llmProvider: string | undefined;
-
-      if (options.useLLM) {
-        const llmResult = await this.runOptionalLLM(contextBundle.prompt);
-        if (llmResult) {
-          llmUsed = true;
-          llmProvider = llmResult.provider;
-          suggestions.push(...llmResult.suggestions);
-        }
-      }
+      const llmResult = options.useLLM ? await this.runOptionalLLM(contextBundle.prompt) : null;
+      if (llmResult) suggestions.push(...llmResult.suggestions);
 
       return {
         timestamp: new Date().toISOString(),
@@ -109,8 +105,8 @@ export class HybridReviewer {
           cyclesCount: health.circularDependencies.length,
           highComplexityCount: health.complexityHotspots.length,
         },
-        llmUsed,
-        llmProvider,
+        llmUsed: llmResult !== null,
+        llmProvider: llmResult?.provider,
         promptContext: contextBundle.stats,
       };
     } finally {
@@ -222,84 +218,64 @@ export class HybridReviewer {
     };
   }
 
-  private async runOptionalLLM(
-    prompt: string,
-  ): Promise<{ provider: string; suggestions: CodeReviewSuggestion[] } | null> {
-    const openaiKey = process.env.OPENAI_API_KEY;
-    const geminiKey = process.env.GEMINI_API_KEY;
-    const anthropicKey = process.env.ANTHROPIC_API_KEY;
-
+  private async runOptionalLLM(prompt: string): Promise<LLMReview | null> {
+    const { OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY } = process.env;
     try {
-      if (openaiKey) {
-        const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/$/, '');
-        const model = process.env.OPENAI_MODEL ?? 'gpt-4o-mini';
-        const res = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openaiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: prompt }],
-            temperature: 0.1,
-          }),
-          signal: AbortSignal.timeout(25_000),
-        });
-        if (!res.ok) return null;
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        const text = data.choices?.[0]?.message?.content ?? '';
-        return { provider: `openai:${model}`, suggestions: parseLLMSuggestions(text) };
-      }
-
-      if (geminiKey) {
-        const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { temperature: 0.1 },
-            }),
-            signal: AbortSignal.timeout(25_000),
-          },
-        );
-        if (!res.ok) return null;
-        const data = (await res.json()) as {
-          candidates?: { content?: { parts?: { text?: string }[] } }[];
-        };
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-        return { provider: `gemini:${model}`, suggestions: parseLLMSuggestions(text) };
-      }
-
-      if (anthropicKey) {
-        const model = process.env.ANTHROPIC_MODEL ?? 'claude-3-5-sonnet-latest';
-        const res = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': anthropicKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 1200,
-            messages: [{ role: 'user', content: prompt }],
-          }),
-          signal: AbortSignal.timeout(25_000),
-        });
-        if (!res.ok) return null;
-        const data = (await res.json()) as { content?: { text?: string }[] };
-        const text = data.content?.[0]?.text ?? '';
-        return { provider: `anthropic:${model}`, suggestions: parseLLMSuggestions(text) };
-      }
+      if (OPENAI_API_KEY) return await reviewWithOpenAI(prompt, OPENAI_API_KEY);
+      if (GEMINI_API_KEY) return await reviewWithGemini(prompt, GEMINI_API_KEY);
+      if (ANTHROPIC_API_KEY) return await reviewWithAnthropic(prompt, ANTHROPIC_API_KEY);
     } catch {
       return null;
     }
     return null;
   }
+}
+
+async function llmResponse<T>(url: string, headers: Record<string, string>, body: object): Promise<T | null> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(25_000),
+  });
+  return response.ok ? await response.json() as T : null;
+}
+
+async function reviewWithOpenAI(prompt: string, key: string): Promise<LLMReview | null> {
+  const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/$/, '');
+  const model = process.env.OPENAI_MODEL ?? 'gpt-4o-mini';
+  const data = await llmResponse<{ choices?: { message?: { content?: string } }[] }>(
+    `${baseUrl}/chat/completions`,
+    { Authorization: `Bearer ${key}` },
+    { model, messages: [{ role: 'user', content: prompt }], temperature: 0.1 },
+  );
+  if (data === null) return null;
+  const text = data.choices?.[0]?.message?.content ?? '';
+  return { provider: `openai:${model}`, suggestions: parseLLMSuggestions(text) };
+}
+
+async function reviewWithGemini(prompt: string, key: string): Promise<LLMReview | null> {
+  const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+  const data = await llmResponse<{ candidates?: { content?: { parts?: { text?: string }[] } }[] }>(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
+    {},
+    { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1 } },
+  );
+  if (data === null) return null;
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+  return { provider: `gemini:${model}`, suggestions: parseLLMSuggestions(text) };
+}
+
+async function reviewWithAnthropic(prompt: string, key: string): Promise<LLMReview | null> {
+  const model = process.env.ANTHROPIC_MODEL ?? 'claude-3-5-sonnet-latest';
+  const data = await llmResponse<{ content?: { text?: string }[] }>(
+    'https://api.anthropic.com/v1/messages',
+    { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+    { model, max_tokens: 1200, messages: [{ role: 'user', content: prompt }] },
+  );
+  if (data === null) return null;
+  const text = data.content?.[0]?.text ?? '';
+  return { provider: `anthropic:${model}`, suggestions: parseLLMSuggestions(text) };
 }
 
 export function parseLLMSuggestions(text: string): CodeReviewSuggestion[] {

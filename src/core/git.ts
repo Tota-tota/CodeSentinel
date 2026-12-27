@@ -40,51 +40,47 @@ export function getWorkingTreeDiff(repoDir: string): DiffFile[] {
 
 export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
   const files: DiffFile[] = [];
-  if (!rawDiff.trim()) return files;
+  for (const chunk of rawDiff.split(/^diff --git /m).slice(1)) {
+    const file = parseDiffFile(chunk);
+    if (file) files.push(file);
+  }
+  return files;
+}
 
-  const chunks = rawDiff.split(/^diff --git /m).slice(1);
-  for (const chunk of chunks) {
-    const lines = chunk.split('\n');
-    const header = lines[0] ?? '';
-    const matchPaths = header.match(/^a\/(.+?)\s+b\/(.+)$/);
-    if (!matchPaths) continue;
+function parseDiffFile(chunk: string): DiffFile | undefined {
+  const lines = chunk.split('\n');
+  const matchPaths = lines[0].match(/^a\/(.+?)\s+b\/(.+)$/);
+  if (!matchPaths) return;
 
-    let filePath = toPosix(matchPaths[2]);
-    let status: DiffFile['status'] = 'modified';
-    const addedLines: number[] = [];
-    const hunks: { startLine: number; lineCount: number }[] = [];
+  let filePath = toPosix(matchPaths[2]);
+  let status: DiffFile['status'] = 'modified';
+  const addedLines: number[] = [];
+  const hunks: DiffFile['hunks'] = [];
 
-    for (const line of lines) {
-      if (line.startsWith('new file mode')) status = 'added';
-      else if (line.startsWith('deleted file mode')) {
-        status = 'deleted';
-        filePath = toPosix(matchPaths[1]);
-      } else if (line.startsWith('rename to ')) {
-        status = 'renamed';
-        filePath = toPosix(line.slice('rename to '.length).trim());
-      } else if (line.startsWith('@@')) {
-        const hm = line.match(/@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/);
-        if (hm) {
-          const startLine = Number(hm[1]);
-          const lineCount = hm[2] === undefined ? 1 : Number(hm[2]);
-          if (lineCount > 0) {
-            hunks.push({ startLine, lineCount });
-            for (let ln = startLine; ln < startLine + lineCount; ln++) {
-              addedLines.push(ln);
-            }
-          }
-        }
+  for (const line of lines) {
+    if (line.startsWith('new file mode')) status = 'added';
+    else if (line.startsWith('deleted file mode')) {
+      status = 'deleted';
+      filePath = toPosix(matchPaths[1]);
+    } else if (line.startsWith('rename to ')) {
+      status = 'renamed';
+      filePath = toPosix(line.slice('rename to '.length).trim());
+    } else if (line.startsWith('@@')) {
+      const hunk = parseHunk(line);
+      if (!hunk) continue;
+      hunks.push(hunk);
+      for (let ln = hunk.startLine; ln < hunk.startLine + hunk.lineCount; ln++) {
+        addedLines.push(ln);
       }
     }
-
-    files.push({
-      filePath,
-      status,
-      addedLines,
-      hunks,
-      patch: 'diff --git ' + chunk.trimEnd(),
-    });
   }
 
-  return files;
+  return { filePath, status, addedLines, hunks, patch: 'diff --git ' + chunk.trimEnd() };
+}
+
+function parseHunk(line: string): DiffFile['hunks'][number] | undefined {
+  const match = line.match(/@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+  if (!match) return;
+  const lineCount = Number(match[2] ?? 1);
+  if (lineCount > 0) return { startLine: Number(match[1]), lineCount };
 }

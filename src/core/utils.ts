@@ -172,6 +172,7 @@ export function stripCommentsAndStrings(
 ): string {
   const out: string[] = [];
   const lineComment = { 'c-like': '//', python: '#', sql: '--' }[lang];
+  const quotes = lang === 'c-like' ? ['"', "'", '`'] : ['"', "'"];
   let i = 0;
 
   while (i < content.length) {
@@ -192,11 +193,8 @@ export function stripCommentsAndStrings(
     }
 
     const ch = content[i];
-    if (ch === '"' || ch === "'" || (lang === 'c-like' && ch === '`')) {
-      const triple = lang === 'python' && content.startsWith(ch.repeat(3), i);
-      const delimiter = triple ? ch.repeat(3) : ch;
-      const multiline = triple || ch === '`' || lang === 'sql';
-      const end = stringEnd(content, i, delimiter, multiline);
+    if (quotes.includes(ch)) {
+      const end = stringEnd(content, i, lang);
       const token = content.slice(i, end);
       out.push(keepStrings ? token : token.replace(/[^\n]/g, ' '));
       i = end;
@@ -210,7 +208,11 @@ export function stripCommentsAndStrings(
   return out.join('');
 }
 
-function stringEnd(content: string, start: number, delimiter: string, multiline: boolean): number {
+function stringEnd(content: string, start: number, lang: 'c-like' | 'python' | 'sql'): number {
+  const quote = content[start];
+  const triple = lang === 'python' && content.startsWith(quote.repeat(3), start);
+  const delimiter = triple ? quote.repeat(3) : quote;
+  const multiline = triple || quote === '`' || lang === 'sql';
   let i = start + delimiter.length;
   while (i < content.length) {
     if (content.startsWith(delimiter, i)) return i + delimiter.length;

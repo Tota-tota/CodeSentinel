@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { CodeNode, SASTFinding, SentinelConfig, Severity } from './types.js';
+import type { CodeNode, CustomRuleConfig, SASTFinding, SentinelConfig, Severity } from './types.js';
 import {
   DEFAULT_CONFIG,
   isTestFile,
@@ -24,7 +24,6 @@ interface BuiltInRule {
 interface FileScanContext {
   filePath: string;
   ext: string;
-  rawContent: string;
   rawLines: string[];
   codeLines: string[]; // comments stripped (strings kept)
   strippedLines: string[]; // comments AND strings stripped
@@ -300,59 +299,12 @@ export class SASTEngine {
   public scanRepository(rootDir: string, options: ScanOptions = {}): SASTFinding[] {
     const config = options.config ?? loadConfig(rootDir);
     const disabled = new Set(config.disabledRules);
-    const files = walkSourceFiles(rootDir, config);
-    const findings: SASTFinding[] = [];
+    const findings = walkSourceFiles(rootDir, config).flatMap((absPath) =>
+      this.scanFile(rootDir, absPath, config, disabled, options.onlyLines),
+    );
 
-    for (const absPath of files) {
-      const relPath = toPosix(path.relative(rootDir, absPath));
-      if (options.onlyLines && !options.onlyLines.has(relPath)) continue;
-      if (isTestFile(relPath)) continue;
-
-      let content: string;
-      try {
-        content = fs.readFileSync(absPath, 'utf-8');
-      } catch {
-        continue;
-      }
-
-      const fileFindings = this.scanContent(relPath, content, config, disabled);
-      const allowedLines = options.onlyLines?.get(relPath);
-      for (const f of fileFindings) {
-        if (!allowedLines || allowedLines.has(f.line)) {
-          findings.push(f);
-        }
-      }
-    }
-
-    // QUAL-002: AST Cyclomatic Complexity rule
     if (options.nodes && !disabled.has('QUAL-002')) {
-      for (const n of options.nodes) {
-        if (isTestFile(n.filePath)) continue;
-        if (n.complexity <= config.complexityThreshold) continue;
-        if (options.onlyLines) {
-          const allowed = options.onlyLines.get(n.filePath);
-          if (!allowed) continue;
-          let touches = false;
-          for (let ln = n.startLine; ln <= n.endLine; ln++) {
-            if (allowed.has(ln)) {
-              touches = true;
-              break;
-            }
-          }
-          if (!touches) continue;
-        }
-        findings.push({
-          ruleId: 'QUAL-002',
-          ruleName: 'High Cyclomatic Complexity',
-          filePath: n.filePath,
-          line: n.startLine,
-          column: 1,
-          severity: n.complexity >= config.complexityThreshold * 2 ? 'ERROR' : 'WARNING',
-          message: `Symbol '${n.name}' has cyclomatic complexity ${n.complexity} (threshold ${config.complexityThreshold}).`,
-          snippet: `${n.type} ${n.name} (lines ${n.startLine}-${n.endLine})`,
-          recommendation: 'Split branching logic into smaller focused helpers with early returns.',
-        });
-      }
+      findings.push(...this.findComplexityIssues(options.nodes, config.complexityThreshold, options.onlyLines));
     }
 
     return findings.sort(
@@ -361,6 +313,55 @@ export class SASTEngine {
         a.filePath.localeCompare(b.filePath) ||
         a.line - b.line,
     );
+  }
+
+  private scanFile(
+    rootDir: string,
+    absPath: string,
+    config: SentinelConfig,
+    disabled: Set<string>,
+    onlyLines?: Map<string, Set<number>>,
+  ): SASTFinding[] {
+    const relPath = toPosix(path.relative(rootDir, absPath));
+    const allowedLines = onlyLines?.get(relPath);
+    if ((onlyLines && !allowedLines) || isTestFile(relPath)) return [];
+    let content: string;
+    try {
+      content = fs.readFileSync(absPath, 'utf-8');
+    } catch {
+      return [];
+    }
+    return this.scanContent(relPath, content, config, disabled)
+      .filter((finding) => !allowedLines || allowedLines.has(finding.line));
+  }
+
+  private findComplexityIssues(
+    nodes: CodeNode[],
+    threshold: number,
+    onlyLines?: Map<string, Set<number>>,
+  ): SASTFinding[] {
+    return nodes
+      .filter((node) => node.complexity > threshold && !isTestFile(node.filePath))
+      .filter((node) => !onlyLines || this.touchesChangedLine(node, onlyLines.get(node.filePath)))
+      .map((node) => ({
+        ruleId: 'QUAL-002',
+        ruleName: 'High Cyclomatic Complexity',
+        filePath: node.filePath,
+        line: node.startLine,
+        column: 1,
+        severity: node.complexity >= threshold * 2 ? 'ERROR' : 'WARNING',
+        message: `Symbol '${node.name}' has cyclomatic complexity ${node.complexity} (threshold ${threshold}).`,
+        snippet: `${node.type} ${node.name} (lines ${node.startLine}-${node.endLine})`,
+        recommendation: 'Split branching logic into smaller focused helpers with early returns.',
+      }));
+  }
+
+  private touchesChangedLine(node: CodeNode, changed?: Set<number>): boolean {
+    if (!changed) return false;
+    for (let line = node.startLine; line <= node.endLine; line++) {
+      if (changed.has(line)) return true;
+    }
+    return false;
   }
 
   public scanContent(
@@ -378,7 +379,6 @@ export class SASTEngine {
     const ctx: FileScanContext = {
       filePath: toPosix(relPath),
       ext,
-      rawContent,
       rawLines,
       codeLines,
       strippedLines,
@@ -387,46 +387,38 @@ export class SASTEngine {
     };
 
     const findings: SASTFinding[] = [];
-
     for (const rule of BUILT_IN_RULES) {
+      if (!disabled.has(rule.id)) findings.push(...this.scanRule(ctx, rule));
+    }
+    for (const rule of config.customRules) {
       if (disabled.has(rule.id)) continue;
-      for (const hit of rule.check(ctx)) {
-        if (this.isSuppressed(rawLines, hit.line, rule.id)) continue;
-        findings.push({
-          ruleId: rule.id,
-          ruleName: rule.name,
-          severity: rule.severity,
-          cwe: rule.cwe,
-          recommendation: rule.recommendation,
-          ...hit,
-        });
-      }
+      const compiled = this.compileCustomRule(rule, ext);
+      if (compiled) findings.push(...this.scanRule(ctx, compiled));
     }
-
-    // Custom user-defined regex rules from .codesentinel.json
-    for (const cr of config.customRules) {
-      if (disabled.has(cr.id)) continue;
-      if (cr.extensions?.length && !cr.extensions.includes(ext)) continue;
-      let regex: RegExp;
-      try {
-        regex = new RegExp(cr.pattern);
-      } catch {
-        continue;
-      }
-      for (const hit of regexLineFindings(ctx.codeLines, ctx.filePath, regex, cr.message)) {
-        if (this.isSuppressed(rawLines, hit.line, cr.id)) continue;
-        findings.push({
-          ruleId: cr.id,
-          ruleName: cr.name,
-          severity: cr.severity,
-          cwe: cr.cwe,
-          recommendation: cr.recommendation,
-          ...hit,
-        });
-      }
-    }
-
     return findings;
+  }
+
+  private scanRule(ctx: FileScanContext, rule: BuiltInRule): SASTFinding[] {
+    return rule.check(ctx)
+      .filter((hit) => !this.isSuppressed(ctx.rawLines, hit.line, rule.id))
+      .map((hit) => ({
+        ruleId: rule.id,
+        ruleName: rule.name,
+        severity: rule.severity,
+        cwe: rule.cwe,
+        recommendation: rule.recommendation,
+        ...hit,
+      }));
+  }
+
+  private compileCustomRule(rule: CustomRuleConfig, ext: string): BuiltInRule | undefined {
+    if (rule.extensions?.length && !rule.extensions.includes(ext)) return;
+    try {
+      const regex = new RegExp(rule.pattern);
+      return { ...rule, check: (ctx) => regexLineFindings(ctx.codeLines, ctx.filePath, regex, rule.message) };
+    } catch {
+      return;
+    }
   }
 
   private isSuppressed(rawLines: string[], lineNum: number, ruleId: string): boolean {
