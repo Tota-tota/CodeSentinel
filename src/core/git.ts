@@ -19,23 +19,28 @@ export function isGitRepository(repoDir: string): boolean {
   }
 }
 
+const PATCH_OPTIONS = [
+  '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv',
+  '--src-prefix=a/', '--dst-prefix=b/', '--find-renames',
+];
+
+function readGitDiff(repoDir: string, revision: string[]): DiffFile[] {
+  return parseUnifiedDiff(runGit(repoDir, ['diff', ...PATCH_OPTIONS, ...revision, '--']));
+}
+
 export function getStagedDiff(repoDir: string): DiffFile[] {
-  const raw = runGit(repoDir, ['diff', '--cached', '--unified=0', '--no-color']);
-  return parseUnifiedDiff(raw);
+  return readGitDiff(repoDir, ['--cached']);
 }
 
 export function getRefDiff(repoDir: string, diffRef: string): DiffFile[] {
-  // Basic safety check against option injection (e.g. --output=...)
   if (diffRef.startsWith('-')) {
-    throw new Error(`Invalid git diff ref: ${diffRef}`);
+    throw new Error('Invalid git diff ref: ' + diffRef);
   }
-  const raw = runGit(repoDir, ['diff', '--unified=0', '--no-color', diffRef]);
-  return parseUnifiedDiff(raw);
+  return readGitDiff(repoDir, [diffRef]);
 }
 
 export function getWorkingTreeDiff(repoDir: string): DiffFile[] {
-  const raw = runGit(repoDir, ['diff', '--unified=0', '--no-color']);
-  return parseUnifiedDiff(raw);
+  return readGitDiff(repoDir, []);
 }
 
 export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
@@ -47,35 +52,92 @@ export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
   return files;
 }
 
-function parseDiffFile(chunk: string): DiffFile | undefined {
-  const lines = chunk.split('\n');
-  const matchPaths = lines[0].match(/^a\/(.+?)\s+b\/(.+)$/);
-  if (!matchPaths) return;
+const QUOTED_PATH = /^"(?:[^"\\]|\\.)*"/;
+const PATH_ESCAPES: Record<string, string> = {
+  a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '"': '"', '\\': '\\',
+};
 
-  let filePath = toPosix(matchPaths[2]);
+function decodeGitPath(field: string): string {
+  const quoted = field.match(QUOTED_PATH);
+  if (!quoted) return field.split('\t', 1)[0];
+  const value = quoted[0].slice(1, -1);
+  const bytes: Buffer[] = [];
+  let start = 0;
+  for (const escape of value.matchAll(/\\([0-7]{3}|.)/g)) {
+    const code = escape[1];
+    bytes.push(Buffer.from(value.slice(start, escape.index)));
+    bytes.push(code.length === 3 ? Buffer.from([parseInt(code, 8)]) : Buffer.from(PATH_ESCAPES[code] ?? code));
+    start = escape.index + escape[0].length;
+  }
+  bytes.push(Buffer.from(value.slice(start)));
+  return Buffer.concat(bytes).toString('utf8');
+}
+
+function stripPatchPrefix(value: string): string | undefined {
+  return value === '/dev/null' ? undefined : value.replace(/^[ab]\//, '');
+}
+
+function headerPath(header: string): string | undefined {
+  const quoted = header.match(QUOTED_PATH);
+  if (quoted) {
+    const destination = header.slice(quoted[0].length + 1);
+    return stripPatchPrefix(decodeGitPath(destination));
+  }
+  // For unchanged paths (e.g. a mode-only change), the two names are identical.
+  const separator = (header.length - 1) / 2;
+  const source = header.slice(0, separator);
+  const destination = header.slice(separator + 1);
+  if (source.startsWith('a/') && destination === 'b/' + source.slice(2)) {
+    return destination.slice(2);
+  }
+  const match = header.match(/^a\/.*? (b\/.*|"(?:[^"\\]|\\.)*")$/);
+  return match ? stripPatchPrefix(decodeGitPath(match[1])) : undefined;
+}
+
+function parseFileMetadata(lines: string[]): Pick<DiffFile, 'filePath' | 'status'> | undefined {
+  let oldPath: string | undefined;
+  let newPath: string | undefined;
   let status: DiffFile['status'] = 'modified';
-  const addedLines: number[] = [];
-  const hunks: DiffFile['hunks'] = [];
 
-  for (const line of lines) {
-    if (line.startsWith('new file mode')) status = 'added';
-    else if (line.startsWith('deleted file mode')) {
-      status = 'deleted';
-      filePath = toPosix(matchPaths[1]);
-    } else if (line.startsWith('rename to ')) {
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('@@') || line === 'GIT binary patch') break;
+    if (line.startsWith('new file mode ')) status = 'added';
+    else if (line.startsWith('deleted file mode ')) status = 'deleted';
+    else if (line.startsWith('rename to ')) {
       status = 'renamed';
-      filePath = toPosix(line.slice('rename to '.length).trim());
-    } else if (line.startsWith('@@')) {
-      const hunk = parseHunk(line);
-      if (!hunk) continue;
-      hunks.push(hunk);
-      for (let ln = hunk.startLine; ln < hunk.startLine + hunk.lineCount; ln++) {
-        addedLines.push(ln);
-      }
+      newPath = decodeGitPath(line.slice(10));
+    } else if (line.startsWith('--- ')) {
+      oldPath = stripPatchPrefix(decodeGitPath(line.slice(4)));
+    } else if (line.startsWith('+++ ')) {
+      newPath = stripPatchPrefix(decodeGitPath(line.slice(4)));
     }
   }
 
-  return { filePath, status, addedLines, hunks, patch: 'diff --git ' + chunk.trimEnd() };
+  const filePath = (status === 'deleted' ? oldPath : newPath) ?? headerPath(lines[0]);
+  if (filePath) return { filePath: toPosix(filePath), status };
+}
+
+function parseDiffFile(chunk: string): DiffFile | undefined {
+  const lines = chunk.split(/\r?\n/);
+  const metadata = parseFileMetadata(lines);
+  if (!metadata) return;
+
+  const addedLines: number[] = [];
+  const hunks: DiffFile['hunks'] = [];
+  let nextLine: number | undefined;
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('@@')) {
+      const hunk = parseHunk(line);
+      nextLine = hunk?.startLine;
+      if (hunk) hunks.push(hunk);
+      continue;
+    }
+    if (nextLine === undefined) continue;
+    if (line.startsWith('+')) addedLines.push(nextLine++);
+    else if (line.startsWith(' ')) nextLine++;
+  }
+
+  return { ...metadata, addedLines, hunks, patch: 'diff --git ' + chunk.trimEnd() };
 }
 
 function parseHunk(line: string): DiffFile['hunks'][number] | undefined {

@@ -101,7 +101,17 @@ export interface SearchHit {
 
 export type Severity = 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
 
+export type FindingCategory = 'security' | 'quality';
+
+export interface FindingCounts {
+  critical: number;
+  error: number;
+  warning: number;
+  info: number;
+}
+
 export interface SASTFinding {
+  category?: FindingCategory;
   ruleId: string;
   ruleName: string;
   filePath: string;
@@ -146,12 +156,8 @@ export interface ReviewReport {
   diffRef?: string;
   overallScore: number; // 0 - 100
   grade: 'A' | 'B' | 'C' | 'D' | 'F';
-  riskSummary: {
-    critical: number;
-    error: number;
-    warning: number;
-    info: number;
-  };
+  riskSummary: FindingCounts;
+  categorySummary?: Record<FindingCategory, FindingCounts>;
   findings: SASTFinding[];
   suggestions: CodeReviewSuggestion[];
   blastRadiusSummary: BlastRadiusResult[];
@@ -166,6 +172,7 @@ export interface ReviewReport {
 }
 
 export interface CustomRuleConfig {
+  category?: FindingCategory;
   id: string;
   name: string;
   pattern: string;

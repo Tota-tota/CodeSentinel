@@ -82,7 +82,7 @@ export class CodeGraph {
     }
     this.db = new DatabaseSync(targetDb);
     if (targetDb !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
     }
     this.initSchema();
   }
@@ -142,16 +142,16 @@ export class CodeGraph {
   public indexRepository(force = false): IndexSummary {
     const start = Date.now();
     const diskFiles = walkSourceFiles(this.rootDir, this.config);
-    const existingRows = this.db.prepare('SELECT file_path, hash, mtime_ms FROM files').all() as IndexedFile[];
-    const existing = new Map(existingRows.map((row) => [row.file_path, row]));
     const files = diskFiles.map((absPath) => ({ absPath, relPath: toPosix(path.relative(this.rootDir, absPath)) }));
     const diskPaths = new Set(files.map(({ relPath }) => relPath));
     const statements = this.prepareIndexStatements();
     let indexedFiles = 0;
     let removedFiles = 0;
 
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
+      const existingRows = this.db.prepare('SELECT file_path, hash, mtime_ms FROM files').all() as IndexedFile[];
+      const existing = new Map(existingRows.map((row) => [row.file_path, row]));
       for (const { absPath, relPath } of files) {
         if (this.indexFile(absPath, relPath, force ? undefined : existing.get(relPath), statements)) indexedFiles++;
       }
@@ -214,7 +214,6 @@ export class CodeGraph {
     let content: string;
     try {
       mtime = fs.statSync(absPath).mtimeMs;
-      if (previous && Math.abs(previous.mtime_ms - mtime) < 1) return false;
       content = fs.readFileSync(absPath, 'utf-8');
     } catch {
       return false;
@@ -223,7 +222,9 @@ export class CodeGraph {
     const hash = sha256(content);
     const changed = previous?.hash !== hash;
     if (changed) this.replaceFileSymbols(relPath, this.parser.parseContent(relPath, content), statements);
-    statements.upsertFile.run(relPath, hash, mtime, detectLanguage(relPath));
+    if (changed || previous?.mtime_ms !== mtime) {
+      statements.upsertFile.run(relPath, hash, mtime, detectLanguage(relPath));
+    }
     return changed;
   }
 

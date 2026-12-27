@@ -5,12 +5,14 @@ import type {
   BlastRadiusResult,
   CodeReviewSuggestion,
   DiffFile,
+  FindingCategory,
+  FindingCounts,
   PromptContextStats,
   ReviewReport,
   SASTFinding,
   Severity,
 } from './types.js';
-import { severityRank, truncate } from './utils.js';
+import { findingCategory, severityRank, truncate } from './utils.js';
 
 export interface ReviewOptions {
   mode?: 'full' | 'staged' | 'diff';
@@ -65,11 +67,13 @@ export class HybridReviewer {
 
       const blastRadiusSummary = this.computeBlastSummary(graph, mode, diffFiles, findings);
 
+      const categorySummary = summarizeFindings(findings);
+      const { security, quality } = categorySummary;
       const riskSummary = {
-        critical: findings.filter((f) => f.severity === 'CRITICAL').length,
-        error: findings.filter((f) => f.severity === 'ERROR').length,
-        warning: findings.filter((f) => f.severity === 'WARNING').length,
-        info: findings.filter((f) => f.severity === 'INFO').length,
+        critical: security.critical + quality.critical,
+        error: security.error + quality.error,
+        warning: security.warning + quality.warning,
+        info: security.info + quality.info,
       };
 
       const overallScore = this.computeScore(riskSummary, blastRadiusSummary, health.circularDependencies.length);
@@ -97,6 +101,7 @@ export class HybridReviewer {
         overallScore,
         grade,
         riskSummary,
+        categorySummary,
         findings,
         suggestions,
         blastRadiusSummary,
@@ -138,7 +143,7 @@ export class HybridReviewer {
   }
 
   public computeScore(
-    risk: { critical: number; error: number; warning: number; info: number },
+    risk: FindingCounts,
     blast: BlastRadiusResult[],
     cyclesCount: number,
   ): number {
@@ -304,17 +309,39 @@ export function parseLLMSuggestions(text: string): CodeReviewSuggestion[] {
   }
 }
 
-export function hasFailingFinding(findings: SASTFinding[], threshold?: Severity): boolean {
+function summarizeFindings(findings: SASTFinding[]): Record<FindingCategory, FindingCounts> {
+  const categorySummary = {
+    security: { critical: 0, error: 0, warning: 0, info: 0 },
+    quality: { critical: 0, error: 0, warning: 0, info: 0 },
+  };
+  const severityKeys = { CRITICAL: 'critical', ERROR: 'error', WARNING: 'warning', INFO: 'info' } as const;
+  for (const finding of findings) {
+    categorySummary[findingCategory(finding)][severityKeys[finding.severity]]++;
+  }
+  return categorySummary;
+}
+
+function countsText(counts: FindingCounts): string {
+  return Object.entries(counts).map(([severity, count]) => count + ' ' + severity).join(', ');
+}
+
+export function hasFailingFinding(
+  findings: SASTFinding[],
+  threshold?: Severity,
+  category?: FindingCategory,
+): boolean {
   if (!threshold) return false;
   const minRank = severityRank(threshold);
-  return findings.some((f) => severityRank(f.severity) >= minRank);
+  return findings.some((f) => (!category || findingCategory(f) === category) && severityRank(f.severity) >= minRank);
 }
 
 export function formatTextReport(report: ReviewReport): string {
+  const byCategory = report.categorySummary ?? summarizeFindings(report.findings);
   const lines: string[] = [
-    `CodeSentinel Review — Score: ${report.overallScore}/100 (Grade ${report.grade})`,
+    `CodeSentinel Review — Combined score: ${report.overallScore}/100 (Grade ${report.grade})`,
     `Mode: ${report.mode}${report.diffRef ? ` (${report.diffRef})` : ''} | LLM: ${report.llmUsed ? report.llmProvider : 'off (deterministic SAST + graph)'}`,
-    `Summary: ${report.riskSummary.critical} critical, ${report.riskSummary.error} error, ${report.riskSummary.warning} warning, ${report.riskSummary.info} info`,
+    'Security: ' + countsText(byCategory.security),
+    'Code quality: ' + countsText(byCategory.quality),
   ];
 
   if (report.healthSummary) {
@@ -351,6 +378,7 @@ export function formatTextReport(report: ReviewReport): string {
 }
 
 export function formatMarkdownReport(report: ReviewReport): string {
+  const byCategory = report.categorySummary ?? summarizeFindings(report.findings);
   const lines: string[] = [
     `## CodeSentinel Review — **${report.overallScore}/100 (Grade ${report.grade})**`,
     '',
@@ -358,13 +386,19 @@ export function formatMarkdownReport(report: ReviewReport): string {
     `| :---: | :---: | :---: | :---: | :---: | :---: |`,
     `| ${report.riskSummary.critical} | ${report.riskSummary.error} | ${report.riskSummary.warning} | ${report.riskSummary.info} | \`${report.mode}\` | ${report.llmUsed ? report.llmProvider : 'SAST + Graph'} |`,
     '',
+    '| Category | Critical | Error | Warning | Info |',
+    '| --- | ---: | ---: | ---: | ---: |',
+    ...Object.entries(byCategory).map(([label, counts]) =>
+      '| ' + [label, counts.critical, counts.error, counts.warning, counts.info].join(' | ') + ' |',
+    ),
+    '',
   ];
 
   if (report.findings.length > 0) {
-    lines.push('### Findings', '', '| Severity | Rule | Location | Message |', '| --- | --- | --- | --- |');
+    lines.push('### Findings', '', '| Category | Severity | Rule | Location | Message |', '| --- | --- | --- | --- | --- |');
     for (const f of report.findings) {
       const msg = f.message.replace(/\|/g, '\\|');
-      lines.push(`| ${f.severity} | \`${f.ruleId}\` | \`${f.filePath}:${f.line}\` | ${msg} |`);
+      lines.push(`| ${findingCategory(f)} | ${f.severity} | \`${f.ruleId}\` | \`${f.filePath}:${f.line}\` | ${msg} |`);
     }
     lines.push('');
   } else {
@@ -372,9 +406,10 @@ export function formatMarkdownReport(report: ReviewReport): string {
   }
 
   if (report.blastRadiusSummary.length > 0) {
-    lines.push('### Blast Radius', '', '| Risk | Target | Impacted Symbols | Impacted Files |', '| --- | --- | ---: | ---: |');
+    lines.push('### Blast Radius', '', '| Risk | Target | Impacted Symbols | File Count | Affected Files |', '| --- | --- | ---: | ---: | --- |');
     for (const b of report.blastRadiusSummary.slice(0, 8)) {
-      lines.push(`| ${b.riskLevel} | \`${b.targetSymbol}\` | ${b.totalImpactCount} | ${b.affectedFiles.length} |`);
+      const affected = b.affectedFiles.slice(0, 8).map((file) => file.replace(/\|/g, '\\|')).join(', ');
+      lines.push(`| ${b.riskLevel} | \`${b.targetSymbol}\` | ${b.totalImpactCount} | ${b.affectedFiles.length} | ${affected || '—'} |`);
     }
     lines.push('');
   }
@@ -394,6 +429,7 @@ export function formatSarifReport(report: ReviewReport): string {
       shortDescription: { text: string };
       help: { text: string };
       defaultConfiguration: { level: 'error' | 'warning' | 'note' };
+      properties: { tags: FindingCategory[] };
     }
   >();
 
@@ -408,6 +444,7 @@ export function formatSarifReport(report: ReviewReport): string {
         shortDescription: { text: f.ruleName },
         help: { text: f.recommendation },
         defaultConfiguration: { level: toLevel(f.severity) },
+        properties: { tags: [findingCategory(f)] },
       });
     }
   }
@@ -420,19 +457,20 @@ export function formatSarifReport(report: ReviewReport): string {
         tool: {
           driver: {
             name: 'CodeSentinel',
-            version: '1.0.1',
-            informationUri: 'https://github.com/codesentinel/code-sentinel',
+            version: '1.1.0',
+            informationUri: 'https://github.com/Tota-tota/CodeSentinel',
             rules: Array.from(rulesMap.values()),
           },
         },
         results: report.findings.map((f) => ({
           ruleId: f.ruleId,
           level: toLevel(f.severity),
+          properties: { category: findingCategory(f) },
           message: { text: f.message },
           locations: [
             {
               physicalLocation: {
-                artifactLocation: { uri: f.filePath },
+                artifactLocation: { uri: f.filePath.split('/').map(encodeURIComponent).join('/') },
                 region: { startLine: f.line, startColumn: f.column || 1 },
               },
             },
