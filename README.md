@@ -180,7 +180,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: Tota-tota/CodeSentinel@v1.1.0
+      - uses: Tota-tota/CodeSentinel@v1.1.1
         id: sentinel
         with:
           diff: ${{ github.event.pull_request.base.sha }}...HEAD

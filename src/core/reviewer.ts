@@ -450,14 +450,14 @@ export function formatSarifReport(report: ReviewReport): string {
   }
 
   const sarif = {
-    $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json',
+    $schema: 'https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json',
     version: '2.1.0',
     runs: [
       {
         tool: {
           driver: {
             name: 'CodeSentinel',
-            version: '1.1.0',
+            version: '1.1.1',
             informationUri: 'https://github.com/Tota-tota/CodeSentinel',
             rules: Array.from(rulesMap.values()),
           },

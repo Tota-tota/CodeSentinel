@@ -74,6 +74,10 @@ index 1111111..2222222 100644
 
       const sarif = JSON.parse(formatSarifReport(report));
       assert.equal(sarif.version, '2.1.0');
+      assert.equal(
+        sarif.$schema,
+        'https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json',
+      );
       assert.equal(sarif.runs[0].tool.driver.name, 'CodeSentinel');
       assert.ok(sarif.runs[0].results.some((r: { ruleId: string }) => r.ruleId === 'SEC-003'));
     } finally {
