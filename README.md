@@ -143,7 +143,7 @@ The included workflows test Node.js 24 on Windows and Linux, build the Docker im
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: Tota-tota/CodeSentinel@v1.0.0
+- uses: Tota-tota/CodeSentinel@v1.0.1
   with:
     path: .
     out: reports/codesentinel.sarif

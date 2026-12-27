@@ -420,7 +420,7 @@ export function formatSarifReport(report: ReviewReport): string {
         tool: {
           driver: {
             name: 'CodeSentinel',
-            version: '1.0.0',
+            version: '1.0.1',
             informationUri: 'https://github.com/codesentinel/code-sentinel',
             rules: Array.from(rulesMap.values()),
           },

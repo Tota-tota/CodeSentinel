@@ -1,6 +1,6 @@
 {
   "name": "code-sentinel",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Local Codebase Knowledge Graph, MCP Server, and Hybrid SAST/LLM Code Review Engine",
   "type": "module",
   "main": "dist/index.js",
