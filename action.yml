@@ -1,0 +1,67 @@
+name: 'CodeSentinel Review'
+description: 'Run hybrid SAST + codebase blast-radius review with optional LLM suggestions and SARIF export.'
+author: 'CodeSentinel'
+
+inputs:
+  path:
+    description: 'Repository path to scan'
+    required: false
+    default: '.'
+  diff:
+    description: 'Optional git diff ref range (e.g. origin/main...HEAD)'
+    required: false
+    default: ''
+  format:
+    description: 'Output format: text | json | markdown | sarif'
+    required: false
+    default: 'sarif'
+  fail-on:
+    description: 'Exit non-zero on findings >= INFO|WARNING|ERROR|CRITICAL'
+    required: false
+    default: 'CRITICAL'
+  llm:
+    description: 'Enable optional LLM enrichment (requires OPENAI_API_KEY, GEMINI_API_KEY, or ANTHROPIC_API_KEY)'
+    required: false
+    default: 'false'
+  out:
+    description: 'Output file path'
+    required: false
+    default: 'codesentinel.sarif'
+
+outputs:
+  report-path:
+    description: 'Path to the generated report file'
+    value: ${{ steps.scan.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - name: Build CodeSentinel
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --no-audit --no-fund
+        npm run build
+    - id: scan
+      shell: bash
+      env:
+        SENTINEL_ACTION_DIR: ${{ github.action_path }}
+        SENTINEL_PATH: ${{ inputs.path }}
+        SENTINEL_DIFF: ${{ inputs.diff }}
+        SENTINEL_FORMAT: ${{ inputs.format }}
+        SENTINEL_FAIL_ON: ${{ inputs.fail-on }}
+        SENTINEL_LLM: ${{ inputs.llm }}
+        SENTINEL_OUT: ${{ inputs.out }}
+      run: |
+        args=(--format "$SENTINEL_FORMAT" --out "$SENTINEL_OUT" --fail-on "$SENTINEL_FAIL_ON")
+        if [[ -n "$SENTINEL_DIFF" ]]; then args+=(--diff "$SENTINEL_DIFF"); fi
+        if [[ "$SENTINEL_LLM" == true ]]; then args+=(--llm); fi
+        status=0
+        node "$SENTINEL_ACTION_DIR/dist/cli.js" review "${args[@]}" -- "$SENTINEL_PATH" || status=$?
+        if [[ -f "$SENTINEL_OUT" && "$SENTINEL_OUT" != *$'\n'* && "$SENTINEL_OUT" != *$'\r'* ]]; then
+          printf 'report-path=%s\n' "$SENTINEL_OUT" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$status"

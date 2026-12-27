@@ -1,0 +1,17 @@
+{
+  "ignore": ["node_modules", ".git", "dist", "build", "coverage", "__pycache__", ".codesentinel", ".next", "vendor"],
+  "maxFileSizeBytes": 1048576,
+  "complexityThreshold": 12,
+  "disabledRules": [],
+  "customRules": [
+    {
+      "id": "CUSTOM-001",
+      "name": "Disallow sync sleep in app code",
+      "pattern": "Atomics\\.wait\\s*\\(",
+      "severity": "WARNING",
+      "message": "Blocking main thread with Atomics.wait().",
+      "recommendation": "Use async timers or worker threads instead.",
+      "extensions": [".ts", ".tsx", ".js", ".jsx"]
+    }
+  ]
+}

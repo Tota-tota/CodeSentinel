@@ -1,0 +1,33 @@
+name: CodeSentinel PR Review
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Review PR diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node dist/cli.js review . --diff "$BASE_SHA...HEAD" --format sarif --out review.sarif --fail-on error
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('review.sarif') != '' }}
+        with:
+          name: codesentinel-pr-review
+          path: review.sarif

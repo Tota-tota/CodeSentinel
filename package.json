@@ -1,0 +1,48 @@
+{
+  "name": "code-sentinel",
+  "version": "1.0.0",
+  "description": "Local Codebase Knowledge Graph, MCP Server, and Hybrid SAST/LLM Code Review Engine",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "codesentinel": "bin/codesentinel.js"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli.js",
+    "dev": "tsc --watch",
+    "test": "node --test dist/tests/*.test.js",
+    "scan": "node dist/cli.js review . --format text"
+  },
+  "keywords": [
+    "ast",
+    "code-graph",
+    "mcp-server",
+    "code-review",
+    "sast",
+    "static-analysis",
+    "blast-radius",
+    "sarif",
+    "developer-tools"
+  ],
+  "author": "CodeSentinel",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "typescript": "^5.7.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4"
+  }
+}
