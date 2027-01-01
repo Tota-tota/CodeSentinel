@@ -53,6 +53,35 @@ describe('SASTEngine', () => {
     assert.ok(ids.has('QUAL-001'));
   });
 
+  it('recognizes Django tests.py for secret checks without skipping other rules', () => {
+    const source = 'create_user(password="Fixture-pass-123")\ntry:\n    run()\nexcept Exception:\n    pass';
+    for (const file of ['apps/accounts/tests.py', 'apps\\accounts\\tests.py', 'tests.py']) {
+      const rules = engine.scanContent(file, source).map((finding) => finding.ruleId);
+      assert.ok(!rules.includes('SEC-001'), file);
+      assert.ok(rules.includes('QUAL-001'), file);
+    }
+    assert.ok(engine.scanContent('apps/accounts/fixtures.py', source).some((finding) => finding.ruleId === 'SEC-001'));
+  });
+
+  it('accepts Python DB-API placeholders and flags application-side SQL formatting', () => {
+    const source = [
+      "cursor.execute('SELECT pg_advisory_xact_lock(%s)', [lock_id])",
+      'cursor.execute(',
+      '    """SELECT value',
+      '       FROM metrics WHERE id = %(id)s""",',
+      '    {"id": metric_id},',
+      ')',
+      "sql = 'SELECT value FROM metrics WHERE id = %s'",
+      'cursor.execute(sql, (metric_id,))',
+      "cursor.execute('SELECT %s' % metric_id)",
+      "cursor.execute(f'SELECT {metric_id}')",
+      "cursor.execute('SELECT ' + projection)",
+      "cursor.execute('SELECT {}'.format(projection))",
+    ].join('\n');
+    const sql = engine.scanContent('apps/metrics/queries.py', source).filter((finding) => finding.ruleId === 'SEC-002');
+    assert.deepEqual(sql.map((finding) => finding.line), [9, 10, 11, 12]);
+  });
+
   it('respects inline codesentinel-ignore suppressions and skips comments', () => {
     const clean = [
       '// eval(userInput) in comment must not trigger',
