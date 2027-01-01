@@ -77,9 +77,11 @@ describe('SASTEngine', () => {
       "cursor.execute(f'SELECT {metric_id}')",
       "cursor.execute('SELECT ' + projection)",
       "cursor.execute('SELECT {}'.format(projection))",
+      "self.client.post(f'/admin/audit/{entry.id}/delete/', {'post': 'yes'})",
+      "cursor.execute(f'DELETE FROM metrics WHERE id = {metric_id}')",
     ].join('\n');
     const sql = engine.scanContent('apps/metrics/queries.py', source).filter((finding) => finding.ruleId === 'SEC-002');
-    assert.deepEqual(sql.map((finding) => finding.line), [9, 10, 11, 12]);
+    assert.deepEqual(sql.map((finding) => finding.line), [9, 10, 11, 12, 14]);
   });
 
   it('respects inline codesentinel-ignore suppressions and skips comments', () => {

@@ -60,7 +60,7 @@ function regexLineFindings(
   return out;
 }
 
-const SQL_KEYWORD = /\b(?:SELECT|INSERT|UPDATE|DELETE)\b/i;
+const SQL_STATEMENT_START = /^\s*(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|WITH)\b/i;
 const SQL_INTERPOLATION_MESSAGE = 'SQL statement appears to interpolate or concatenate dynamic input.';
 
 function pythonSqlFindings(ctx: FileScanContext): ReturnType<typeof regexLineFindings> {
@@ -69,7 +69,7 @@ function pythonSqlFindings(ctx: FileScanContext): ReturnType<typeof regexLineFin
   const findings: ReturnType<typeof regexLineFindings> = [];
   for (const match of source.matchAll(literals)) {
     const { prefix, value } = match.groups!;
-    if (!SQL_KEYWORD.test(value)) continue;
+    if (!SQL_STATEMENT_START.test(value)) continue;
 
     const suffix = source.slice(match.index + match[0].length);
     const interpolated = prefix?.toLowerCase().includes('f') && value.replace(/\{\{/g, '').includes('{');
