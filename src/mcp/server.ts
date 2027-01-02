@@ -24,7 +24,7 @@ export function createMcpServer(defaultRootDir: string): McpServer {
   const lockedRoot = path.resolve(defaultRootDir);
   const server = new McpServer({
     name: 'code-sentinel',
-    version: '1.1.2',
+    version: '1.1.3',
   });
 
   const resolveRepo = (requested?: string): string =>

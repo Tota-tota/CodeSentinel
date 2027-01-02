@@ -459,7 +459,7 @@ export function formatSarifReport(report: ReviewReport): string {
         tool: {
           driver: {
             name: 'CodeSentinel',
-            version: '1.1.2',
+            version: '1.1.3',
             informationUri: 'https://github.com/Tota-tota/CodeSentinel',
             rules: Array.from(rulesMap.values()),
           },
