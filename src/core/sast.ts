@@ -6,6 +6,7 @@ import {
   DEFAULT_CONFIG,
   findingCategory,
   isTestFile,
+  lineNumberAt,
   loadConfig,
   severityRank,
   stripCommentsAndStrings,
@@ -59,6 +60,34 @@ function regexLineFindings(
   return out;
 }
 
+const SQL_STATEMENT_START = /^\s*(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|WITH)\b/i;
+const SQL_INTERPOLATION_MESSAGE = 'SQL statement appears to interpolate or concatenate dynamic input.';
+
+function pythonSqlFindings(ctx: FileScanContext): ReturnType<typeof regexLineFindings> {
+  const source = ctx.codeLines.join('\n');
+  const literals = /(?:(?<prefix>fr|rf|f|r|u|b|br|rb))?(?<quote>"""|'''|"|')(?<value>(?:\\[\s\S]|(?!\k<quote>)[^\\])*?)\k<quote>/gi;
+  const findings: ReturnType<typeof regexLineFindings> = [];
+  for (const match of source.matchAll(literals)) {
+    const { prefix, value } = match.groups!;
+    if (!SQL_STATEMENT_START.test(value)) continue;
+
+    const suffix = source.slice(match.index + match[0].length);
+    const interpolated = prefix?.toLowerCase().includes('f') && value.replace(/\{\{/g, '').includes('{');
+    // DB-API placeholders inside a literal are data. Python formatting operators occur after it.
+    if (!interpolated && !/^[ \t]*(?:%(?!=)|\+(?!=)|\.format(?:_map)?\s*\()/.test(suffix)) continue;
+
+    const line = lineNumberAt(source, match.index);
+    findings.push({
+      filePath: ctx.filePath,
+      line,
+      column: match.index - source.lastIndexOf('\n', match.index - 1),
+      message: SQL_INTERPOLATION_MESSAGE,
+      snippet: truncate(ctx.codeLines[line - 1].trim(), 140),
+    });
+  }
+  return findings;
+}
+
 const BUILT_IN_RULES: BuiltInRule[] = [
   {
     id: 'SEC-001',
@@ -67,7 +96,7 @@ const BUILT_IN_RULES: BuiltInRule[] = [
     cwe: 'CWE-798',
     recommendation: 'Move secrets into environment variables or a secret manager and rotate exposed credentials.',
     check: (ctx) => {
-      if (ctx.isTest) return [];
+      if (ctx.isTest || /(?:^|\/)tests\.py$/i.test(ctx.filePath)) return [];
       const hits: Omit<SASTFinding, 'ruleId' | 'ruleName' | 'severity' | 'cwe' | 'recommendation'>[] = [];
       for (let i = 0; i < ctx.rawLines.length; i++) {
         const line = ctx.rawLines[i];
@@ -97,12 +126,13 @@ const BUILT_IN_RULES: BuiltInRule[] = [
     severity: 'CRITICAL',
     cwe: 'CWE-89',
     recommendation: 'Use parameterized queries / prepared statements instead of string interpolation or concatenation.',
-    check: (ctx) =>
-      regexLineFindings(
+    check: (ctx) => ctx.ext === '.py'
+      ? pythonSqlFindings(ctx)
+      : regexLineFindings(
         ctx.codeLines,
         ctx.filePath,
         /(?:SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?(?:\$\{|%\s*s|\+\s*[a-zA-Z_]|f['"])/i,
-        'SQL statement appears to interpolate or concatenate dynamic input.',
+        SQL_INTERPOLATION_MESSAGE,
         (line) => !line.includes('prepare(') && /['"`f]/.test(line),
       ),
   },
